@@ -34,6 +34,7 @@ drift-watchdog/
   - Compares Logistic Regression, Random Forest, and XGBoost pipelines in MLflow (`sqlite:///mlflow.db`)
   - Logs hyperparameters, F1, ROC-AUC, accuracy, precision, recall, and aggregated raw feature importances
   - Registers versions under `loan-default-model` and sets the `champion` alias via `MlflowClient.set_registered_model_alias`
+  - **Champion (`v3` XGBoost, retrained on the audited 22-feature schema):** `val_roc_auc = 0.8116` (`val_f1 = 0.4966`), and **`0.8012` (~`0.80`) ROC-AUC / `0.4859` F1** on the held-out `stream_pool.csv` (`0` duplicate feature rows shared with `train`; the earlier `0.8238` AUC was from the initial pre-audit 28-feature run before dropping leakage/constant/sensitive columns).
 
 ## Data Audit, Selection Bias & Limitations
 
@@ -74,7 +75,7 @@ drift-watchdog/
 ## Phase 5: Threshold Tuning & Decision Rules
 
 - **Pure decision rules ([`monitor/rules.py`](monitor/rules.py)):** Combines per-feature threshold (`0.10`), minimum feature count (`K=1`), importance-weighted cutoff (`min_weighted_drift=0.015` from `artifacts/feature_importances.json`), and consecutive persistence (`M=3` windows read from PostgreSQL `drift_runs` so container restarts preserve streak state).
-- **Offline threshold study ([`monitor/threshold_study.py`](monitor/threshold_study.py), [`docs/threshold_study.md`](docs/threshold_study.md)):** Tuned across `480` stable windows (`20` shuffled passes) and `11` shift scenarios (numeric, categorical, multi-feature, sudden/gradual) using a `500`-row hop matching `DRIFT_MIN_ROWS` and real AUC-drop damage (`> 2σ = 0.0392`); selected **`weighted_0.015_t0.10_M3`** (`0/480` false alarms, `1500 reqs` median delay on actionable shifts, `0/2` missed actionable shifts, and avoids `Credit_Score` noise).
+- **Offline threshold study ([`monitor/threshold_study.py`](monitor/threshold_study.py), [`docs/threshold_study.md`](docs/threshold_study.md)):** Tuned across `480` stable windows (`20` shuffled passes) and `11` shift scenarios (numeric, categorical, multi-feature, sudden/gradual) using a `500`-row hop matching `DRIFT_MIN_ROWS`. A shift is classified as **actionable** if either its `AUC drop > 2σ_AUC` (`0.0392`) **or** its `F1 drop > 2σ_F1` (`0.0574` at the `0.5` threshold). Selected **`weighted_0.015_t0.10_M3`** (`0/480` false alarms, `1500 reqs` median delay on actionable shifts, `0/2` missed actionable shifts, and avoids `Credit_Score` noise).
 
 ## Limitations
 
