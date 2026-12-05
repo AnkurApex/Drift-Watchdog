@@ -15,7 +15,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
-from threading import Event
+from threading import Event, Lock, Thread
 from typing import Any, Optional
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -27,13 +27,19 @@ import mlflow.sklearn
 import pandas as pd
 from evidently import DataDefinition, Dataset, Report
 from evidently.presets import DataDriftPreset
+from sklearn.metrics import f1_score, roc_auc_score
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine
 
 from db.logger import DB_COLUMN_TO_FEATURE, FEATURE_TO_DB_COLUMN, build_database_url
+from monitor.alerts import format_message, next_episode_state, send_telegram
 from monitor.rules import RuleParams, check_consecutive, evaluate_window, load_feature_importances
 from training.config import (
     ARTIFACTS_DIR,
+    BASELINE_AUC_MEAN,
+    BASELINE_AUC_STD,
+    BASELINE_F1_MEAN,
+    BASELINE_F1_STD,
     CATEGORICAL_FEATURES,
     CHAMPION_ALIAS,
     DRIFT_CAT_METHOD,
@@ -50,17 +56,22 @@ from training.config import (
     FEATURE_COLUMNS,
     MLFLOW_TRACKING_URI,
     NUMERIC_FEATURES,
+    PREDICTION_THRESHOLD,
     REGISTERED_MODEL_NAME,
     REPORTS_DIR,
+    ROLLING_PERF_MIN_LABELS,
+    ROLLING_PERF_WINDOW,
     TRAIN_SPLIT_PATH,
     VAL_SPLIT_PATH,
 )
+from training.retrain import retrain_from_db
 
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
 logger = logging.getLogger("drift_watchdog.monitor")
+_RETRAIN_LOCK = Lock()
 
 _DRIFT_DDL_STATEMENTS = [
     """
@@ -80,6 +91,10 @@ _DRIFT_DDL_STATEMENTS = [
         consecutive_count INTEGER NOT NULL DEFAULT 0,
         rule_triggered BOOLEAN NOT NULL DEFAULT FALSE,
         rule_name TEXT NOT NULL DEFAULT '',
+        rolling_labelled_count INTEGER NOT NULL DEFAULT 0,
+        rolling_auc DOUBLE PRECISION,
+        rolling_f1 DOUBLE PRECISION,
+        perf_degraded BOOLEAN NOT NULL DEFAULT FALSE,
         report_path TEXT NOT NULL
     );
     """,
@@ -88,6 +103,10 @@ _DRIFT_DDL_STATEMENTS = [
     "ALTER TABLE drift_runs ADD COLUMN IF NOT EXISTS consecutive_count INTEGER NOT NULL DEFAULT 0;",
     "ALTER TABLE drift_runs ADD COLUMN IF NOT EXISTS rule_triggered BOOLEAN NOT NULL DEFAULT FALSE;",
     "ALTER TABLE drift_runs ADD COLUMN IF NOT EXISTS rule_name TEXT NOT NULL DEFAULT '';",
+    "ALTER TABLE drift_runs ADD COLUMN IF NOT EXISTS rolling_labelled_count INTEGER NOT NULL DEFAULT 0;",
+    "ALTER TABLE drift_runs ADD COLUMN IF NOT EXISTS rolling_auc DOUBLE PRECISION;",
+    "ALTER TABLE drift_runs ADD COLUMN IF NOT EXISTS rolling_f1 DOUBLE PRECISION;",
+    "ALTER TABLE drift_runs ADD COLUMN IF NOT EXISTS perf_degraded BOOLEAN NOT NULL DEFAULT FALSE;",
     """
     CREATE INDEX IF NOT EXISTS idx_drift_runs_window_end
         ON drift_runs (window_end DESC);
@@ -111,6 +130,42 @@ _DRIFT_DDL_STATEMENTS = [
     """
     CREATE INDEX IF NOT EXISTS idx_feature_drift_scores_feature_name
         ON feature_drift_scores (feature_name, run_id DESC);
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS alerts (
+        alert_id SERIAL PRIMARY KEY,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        run_id INTEGER REFERENCES drift_runs(run_id) ON DELETE SET NULL,
+        episode_id INTEGER NOT NULL,
+        rule_name TEXT NOT NULL,
+        weighted_drift DOUBLE PRECISION,
+        top_features JSONB,
+        window_start TIMESTAMPTZ,
+        window_end TIMESTAMPTZ,
+        report_path TEXT,
+        sent BOOLEAN NOT NULL DEFAULT FALSE,
+        send_error TEXT
+    );
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_alerts_episode_id
+        ON alerts (episode_id DESC);
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS model_events (
+        event_id SERIAL PRIMARY KEY,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        event_type TEXT NOT NULL,
+        reason TEXT,
+        champion_version TEXT,
+        challenger_version TEXT,
+        metrics JSONB,
+        alert_id INTEGER REFERENCES alerts(alert_id) ON DELETE SET NULL
+    );
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_model_events_created_at
+        ON model_events (created_at DESC);
     """,
 ]
 
@@ -338,6 +393,152 @@ def fetch_prior_window_hits(engine: Engine, limit: int) -> list[bool]:
     return [bool(flag) for flag in reversed(rows)]
 
 
+def fetch_episode_state(engine: Engine) -> tuple[bool, int, bool]:
+    """Read previous rule_triggered state and latest alert episode_id from Postgres."""
+    with engine.connect() as conn:
+        last_triggered = conn.execute(
+            text("SELECT rule_triggered FROM drift_runs ORDER BY window_end DESC LIMIT 1")
+        ).scalar_one_or_none()
+        max_ep = conn.execute(text("SELECT COALESCE(MAX(episode_id), 0) FROM alerts")).scalar_one()
+    prev_trig = bool(last_triggered) if last_triggered is not None else False
+    return prev_trig, int(max_ep), prev_trig
+
+
+def compute_rolling_performance(
+    engine: Engine,
+    window: int = ROLLING_PERF_WINDOW,
+    min_labels: int = ROLLING_PERF_MIN_LABELS,
+) -> dict[str, Any]:
+    """Compute rolling AUC and F1 over the latest `window` labelled predictions."""
+    sql = text(
+        """
+        SELECT p.default_probability, l.true_label
+        FROM predictions p
+        INNER JOIN labels l ON l.request_id = p.request_id
+        ORDER BY p.created_at DESC
+        LIMIT :window
+        """
+    )
+    with engine.connect() as conn:
+        rows = conn.execute(sql, {"window": window}).mappings().all()
+
+    n_labels = len(rows)
+    if n_labels < min_labels:
+        return {
+            "rolling_labelled_count": n_labels,
+            "rolling_auc": None,
+            "rolling_f1": None,
+            "perf_degraded": False,
+        }
+
+    y_true = [int(r["true_label"]) for r in rows]
+    y_prob = [float(r["default_probability"]) for r in rows]
+    y_pred = [1 if p >= PREDICTION_THRESHOLD else 0 for p in y_prob]
+
+    auc_val: Optional[float] = None
+    if len(set(y_true)) >= 2:
+        auc_val = round(float(roc_auc_score(y_true, y_prob)), 4)
+    f1_val = round(float(f1_score(y_true, y_pred, zero_division=0)), 4)
+
+    auc_floor = BASELINE_AUC_MEAN - 2.0 * BASELINE_AUC_STD
+    f1_floor = BASELINE_F1_MEAN - 2.0 * BASELINE_F1_STD
+    degraded = (auc_val is not None and auc_val < auc_floor) or (f1_val < f1_floor)
+    return {
+        "rolling_labelled_count": n_labels,
+        "rolling_auc": auc_val,
+        "rolling_f1": f1_val,
+        "perf_degraded": bool(degraded),
+    }
+
+
+def store_alert(
+    engine: Engine,
+    run_id: int,
+    episode_id: int,
+    rule_name: str,
+    weighted_drift: float,
+    top_features: list[dict[str, Any]],
+    window_start: datetime,
+    window_end: datetime,
+    report_path: str,
+    sent: bool,
+    send_error: Optional[str],
+) -> int:
+    """Insert an alert record into `alerts` and return `alert_id`."""
+    sql = text(
+        """
+        INSERT INTO alerts (
+            run_id,
+            episode_id,
+            rule_name,
+            weighted_drift,
+            top_features,
+            window_start,
+            window_end,
+            report_path,
+            sent,
+            send_error
+        )
+        VALUES (
+            :run_id,
+            :episode_id,
+            :rule_name,
+            :weighted_drift,
+            CAST(:top_features AS JSONB),
+            :window_start,
+            :window_end,
+            :report_path,
+            :sent,
+            :send_error
+        )
+        RETURNING alert_id
+        """
+    )
+    with engine.begin() as conn:
+        return int(
+            conn.execute(
+                sql,
+                {
+                    "run_id": run_id,
+                    "episode_id": episode_id,
+                    "rule_name": rule_name,
+                    "weighted_drift": weighted_drift,
+                    "top_features": json.dumps(top_features),
+                    "window_start": window_start,
+                    "window_end": window_end,
+                    "report_path": report_path,
+                    "sent": sent,
+                    "send_error": send_error,
+                },
+            ).scalar_one()
+        )
+
+
+def _run_retrain_async(
+    database_url: str,
+    tracking_uri: Optional[str],
+    train_path: Path,
+    alert_id: int,
+) -> None:
+    """Execute retraining in a background thread so slow training never stalls monitor."""
+    if not _RETRAIN_LOCK.acquire(blocking=False):
+        logger.info("Skipping async retrain for alert #%d: retrain already in progress.", alert_id)
+        return
+    engine = create_engine(database_url, pool_pre_ping=True)
+    try:
+        retrain_from_db(
+            engine=engine,
+            tracking_uri=tracking_uri,
+            train_path=train_path,
+            alert_id=alert_id,
+        )
+    except Exception as exc:
+        logger.exception("Background retrain failed for alert #%d: %s", alert_id, exc)
+    finally:
+        engine.dispose()
+        _RETRAIN_LOCK.release()
+
+
 def store_drift_results(
     engine: Engine,
     window_start: datetime,
@@ -365,6 +566,10 @@ def store_drift_results(
             consecutive_count,
             rule_triggered,
             rule_name,
+            rolling_labelled_count,
+            rolling_auc,
+            rolling_f1,
+            perf_degraded,
             report_path
         )
         VALUES (
@@ -381,6 +586,10 @@ def store_drift_results(
             :consecutive_count,
             :rule_triggered,
             :rule_name,
+            :rolling_labelled_count,
+            :rolling_auc,
+            :rolling_f1,
+            :perf_degraded,
             :report_path
         )
         RETURNING run_id
@@ -427,6 +636,10 @@ def store_drift_results(
                     "consecutive_count": summary.get("consecutive_count", 0),
                     "rule_triggered": summary.get("rule_triggered", False),
                     "rule_name": summary.get("rule_name", ""),
+                    "rolling_labelled_count": summary.get("rolling_labelled_count", 0),
+                    "rolling_auc": summary.get("rolling_auc"),
+                    "rolling_f1": summary.get("rolling_f1"),
+                    "perf_degraded": summary.get("perf_degraded", False),
                     "report_path": report_path,
                 },
             ).scalar_one()
@@ -461,6 +674,8 @@ def run_drift_check(
     train_path: Path = TRAIN_SPLIT_PATH,
     val_path: Path = VAL_SPLIT_PATH,
     tracking_uri: Optional[str] = None,
+    trigger_retrain: bool = True,
+    async_retrain: bool = False,
 ) -> dict[str, Any]:
     """Execute one idempotent drift evaluation over the next unprocessed window."""
     db_url = database_url or build_database_url()
@@ -513,10 +728,12 @@ def run_drift_check(
             prediction_score=summary["prediction_drift_score"],
         )
         prior_hits = fetch_prior_window_hits(engine, limit=max(rule_params.consecutive_windows - 1, 0))
+        prev_triggered, current_episode_id, open_episode = fetch_episode_state(engine)
         consecutive_count, rule_triggered = check_consecutive(
             prior_hits + [eval_res.window_passed_single],
             rule_params.consecutive_windows,
         )
+        rolling_perf = compute_rolling_performance(engine)
         summary.update(
             {
                 "weighted_drift": eval_res.weighted_drift,
@@ -524,6 +741,7 @@ def run_drift_check(
                 "consecutive_count": consecutive_count,
                 "rule_triggered": rule_triggered,
                 "rule_name": rule_params.name,
+                **rolling_perf,
             }
         )
 
@@ -545,6 +763,70 @@ def run_drift_check(
             feature_rows=feature_rows,
             report_path=str(report_file),
         )
+
+        fire_alert, episode_id, _ = next_episode_state(
+            previous_triggered=prev_triggered,
+            now_triggered=rule_triggered,
+            current_episode_id=current_episode_id,
+            open_episode=open_episode,
+        )
+        alert_id: Optional[int] = None
+        alert_sent = False
+        alert_error: Optional[str] = None
+        retrain_result: Optional[dict[str, Any]] = None
+
+        if fire_alert:
+            top_feats = sorted(
+                [r for r in feature_rows if r["drifted"] and r["feature_type"] != "prediction"],
+                key=lambda r: float(r["drift_score"]),
+                reverse=True,
+            )[:5]
+            msg = format_message(
+                rule_name=rule_params.name,
+                weighted_drift=eval_res.weighted_drift,
+                top_features=top_feats,
+                window_start=window_start,
+                window_end=window_end,
+                report_path=str(report_file),
+                episode_id=episode_id,
+                rolling_auc=rolling_perf["rolling_auc"],
+                rolling_f1=rolling_perf["rolling_f1"],
+                perf_degraded=rolling_perf["perf_degraded"],
+            )
+            alert_sent, alert_error = send_telegram(
+                token=os.getenv("TELEGRAM_BOT_TOKEN"),
+                chat_id=os.getenv("TELEGRAM_CHAT_ID"),
+                text=msg,
+            )
+            alert_id = store_alert(
+                engine=engine,
+                run_id=run_id,
+                episode_id=episode_id,
+                rule_name=rule_params.name,
+                weighted_drift=eval_res.weighted_drift,
+                top_features=top_feats,
+                window_start=window_start,
+                window_end=window_end,
+                report_path=str(report_file),
+                sent=alert_sent,
+                send_error=alert_error,
+            )
+            if trigger_retrain:
+                if async_retrain:
+                    Thread(
+                        target=_run_retrain_async,
+                        args=(db_url, tracking_uri, train_path, alert_id),
+                        daemon=True,
+                    ).start()
+                    retrain_result = {"status": "retrain_dispatched_async", "alert_id": alert_id}
+                else:
+                    retrain_result = retrain_from_db(
+                        engine=engine,
+                        tracking_uri=tracking_uri,
+                        train_path=train_path,
+                        alert_id=alert_id,
+                    )
+
         drifted_names = [r["feature_name"] for r in feature_rows if r["drifted"]]
         result = {
             "status": "completed",
@@ -562,6 +844,15 @@ def run_drift_check(
             "consecutive_count": summary["consecutive_count"],
             "rule_triggered": summary["rule_triggered"],
             "rule_name": summary["rule_name"],
+            "rolling_labelled_count": summary["rolling_labelled_count"],
+            "rolling_auc": summary["rolling_auc"],
+            "rolling_f1": summary["rolling_f1"],
+            "perf_degraded": summary["perf_degraded"],
+            "alert_fired": fire_alert,
+            "alert_id": alert_id,
+            "alert_sent": alert_sent,
+            "alert_error": alert_error,
+            "retrain_result": retrain_result,
             "drifted_columns": drifted_names,
             "report_path": str(report_file),
         }
@@ -596,7 +887,7 @@ def run_scheduler(
     )
     while not stop_event.is_set():
         try:
-            run_drift_check(window_size=window_size, min_rows=min_rows)
+            run_drift_check(window_size=window_size, min_rows=min_rows, async_retrain=True)
         except Exception as exc:
             logger.exception("Drift check iteration failed: %s", exc)
         stop_event.wait(interval_seconds)

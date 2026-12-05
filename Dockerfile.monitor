@@ -18,7 +18,7 @@ RUN pip install --upgrade pip && pip install -r requirements-monitor.txt
 
 COPY db/ ./db/
 COPY monitor/ ./monitor/
-COPY training/__init__.py training/config.py ./training/
+COPY training/ ./training/
 
 CMD ["python", "monitor/drift_job.py"]
 

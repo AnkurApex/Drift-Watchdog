@@ -69,6 +69,10 @@ CREATE TABLE IF NOT EXISTS drift_runs (
     consecutive_count INTEGER NOT NULL DEFAULT 0,
     rule_triggered BOOLEAN NOT NULL DEFAULT FALSE,
     rule_name TEXT NOT NULL DEFAULT '',
+    rolling_labelled_count INTEGER NOT NULL DEFAULT 0,
+    rolling_auc DOUBLE PRECISION,
+    rolling_f1 DOUBLE PRECISION,
+    perf_degraded BOOLEAN NOT NULL DEFAULT FALSE,
     report_path TEXT NOT NULL
 );
 
@@ -92,3 +96,37 @@ CREATE INDEX IF NOT EXISTS idx_feature_drift_scores_run_id
 
 CREATE INDEX IF NOT EXISTS idx_feature_drift_scores_feature_name
     ON feature_drift_scores (feature_name, run_id DESC);
+
+-- Phase 6: Drift alert episodes
+CREATE TABLE IF NOT EXISTS alerts (
+    alert_id SERIAL PRIMARY KEY,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    run_id INTEGER REFERENCES drift_runs(run_id) ON DELETE SET NULL,
+    episode_id INTEGER NOT NULL,
+    rule_name TEXT NOT NULL,
+    weighted_drift DOUBLE PRECISION,
+    top_features JSONB,
+    window_start TIMESTAMPTZ,
+    window_end TIMESTAMPTZ,
+    report_path TEXT,
+    sent BOOLEAN NOT NULL DEFAULT FALSE,
+    send_error TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_alerts_episode_id
+    ON alerts (episode_id DESC);
+
+-- Phase 6 & 7: Retraining, challenger registration, promotion, and rollback events
+CREATE TABLE IF NOT EXISTS model_events (
+    event_id SERIAL PRIMARY KEY,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    event_type TEXT NOT NULL,
+    reason TEXT,
+    champion_version TEXT,
+    challenger_version TEXT,
+    metrics JSONB,
+    alert_id INTEGER REFERENCES alerts(alert_id) ON DELETE SET NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_model_events_created_at
+    ON model_events (created_at DESC);
