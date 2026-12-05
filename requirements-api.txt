@@ -1,0 +1,10 @@
+numpy==2.5.4
+pandas==2.3.2
+scipy==1.16.3
+scikit-learn==1.8.0
+xgboost==3.4.1
+mlflow==3.18.0
+fastapi==0.141.1
+uvicorn==0.34.0
+SQLAlchemy==2.0.36
+psycopg2-binary==2.9.12

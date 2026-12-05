@@ -1,0 +1,109 @@
+"""Central configuration for Phase 1 data splitting and baseline training."""
+
+import os
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+RAW_DATASET_PATH = PROJECT_ROOT / "Loan_Default.csv"
+SPLITS_DIR = PROJECT_ROOT / "data" / "splits"
+ARTIFACTS_DIR = PROJECT_ROOT / "artifacts"
+REPORTS_DIR = Path(os.getenv("DRIFT_REPORTS_DIR", str(ARTIFACTS_DIR / "reports")))
+
+TRAIN_SPLIT_PATH = SPLITS_DIR / "train.csv"
+VAL_SPLIT_PATH = SPLITS_DIR / "val.csv"
+STREAM_SPLIT_PATH = SPLITS_DIR / "stream_pool.csv"
+SPLIT_MANIFEST_PATH = SPLITS_DIR / "split_manifest.json"
+
+ID_COLUMN = "ID"
+TARGET_COLUMN = "Status"
+
+# Constant or near-constant (99.98% single-value) columns that carry no signal
+# and would otherwise pollute drift reports as perpetual "no drift".
+CONSTANT_OR_NEAR_CONSTANT_COLUMNS = [
+    "year",
+    "construction_type",
+    "Secured_by",
+    "Security_Type",
+]
+
+# Post-decision / post-origination leakage columns excluded from modeling.
+# Note: lump_sum_payment=lpsm (2,065 clean rows) defaults 66.25% vs 15.49% for not_lpsm.
+LEAKED_COLUMNS = [
+    "rate_of_interest",
+    "Interest_rate_spread",
+    "Upfront_charges",
+    "lump_sum_payment",
+]
+
+LEAKED_OR_CONSTANT_COLUMNS = CONSTANT_OR_NEAR_CONSTANT_COLUMNS + LEAKED_COLUMNS
+
+# Protected/sensitive attributes excluded from model features to avoid fairness issues,
+# retained in split files only as audit metadata for Phase 7 slice checks.
+SENSITIVE_AUDIT_COLUMNS = [
+    "Gender",
+    "age",
+]
+
+# Core numeric columns required to avoid null-pattern target leakage on property_value/LTV/dtir1.
+# Note: dropping incomplete rows creates selection bias (positive rate shifts 24.64% -> 16.33%).
+REQUIRED_NON_NULL_COLUMNS = [
+    "income",
+    "property_value",
+    "LTV",
+    "dtir1",
+    "term",
+]
+
+NUMERIC_FEATURES = [
+    "loan_amount",
+    "term",
+    "property_value",
+    "income",
+    "Credit_Score",  # Single-feature AUC ~0.503; kept intentionally for benign-drift demos.
+    "LTV",
+    "dtir1",
+]
+
+CATEGORICAL_FEATURES = [
+    "loan_limit",
+    "approv_in_adv",
+    "loan_type",
+    "loan_purpose",
+    "Credit_Worthiness",
+    "open_credit",
+    "business_or_commercial",
+    "Neg_ammortization",
+    "interest_only",
+    "occupancy_type",
+    "total_units",
+    "credit_type",
+    "co-applicant_credit_type",
+    "submission_of_application",
+    "Region",
+]
+
+FEATURE_COLUMNS = NUMERIC_FEATURES + CATEGORICAL_FEATURES
+
+RANDOM_STATE = 42
+PREDICTION_THRESHOLD = 0.5
+TRAIN_FRACTION = 0.60
+VAL_FRACTION = 0.20
+STREAM_FRACTION = 0.20
+DEFAULT_LABEL_DELAY_REQUESTS = 500
+
+MLFLOW_TRACKING_URI = os.getenv(
+    "MLFLOW_TRACKING_URI",
+    f"sqlite:///{(PROJECT_ROOT / 'mlflow.db').as_posix()}",
+)
+MLFLOW_EXPERIMENT_NAME = "drift-watchdog-baseline"
+REGISTERED_MODEL_NAME = "loan-default-model"
+CHAMPION_ALIAS = "champion"
+CHALLENGER_ALIAS = "challenger"
+
+# Phase 4 drift detection configuration
+DRIFT_WINDOW_SIZE = int(os.getenv("DRIFT_WINDOW_SIZE", "1000"))
+DRIFT_MIN_ROWS = int(os.getenv("DRIFT_MIN_ROWS", "500"))
+DRIFT_INTERVAL_SECONDS = int(os.getenv("DRIFT_INTERVAL_SECONDS", "60"))
+DRIFT_MAX_HTML_REPORTS = int(os.getenv("DRIFT_MAX_HTML_REPORTS", "20"))
+DRIFT_NUM_METHOD = "wasserstein"
+DRIFT_CAT_METHOD = "jensenshannon"

@@ -1,0 +1,15 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.deepeval/
+.venv/
+venv/
+.git/
+Loan_Default.csv
+data/
+mlruns/
+mlartifacts/
+mlflow.db
+artifacts/
+*.md
+

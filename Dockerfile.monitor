@@ -1,0 +1,24 @@
+FROM python:3.13-slim
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1 \
+    MLFLOW_DISABLE_AGENT_HINT=1 \
+    DO_NOT_TRACK=1 \
+    EVIDENTLY_DISABLE_TELEMETRY=1
+
+WORKDIR /workspace
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    libgomp1 \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY requirements-monitor.txt ./
+RUN pip install --upgrade pip && pip install -r requirements-monitor.txt
+
+COPY db/ ./db/
+COPY monitor/ ./monitor/
+COPY training/__init__.py training/config.py ./training/
+
+CMD ["python", "monitor/drift_job.py"]
+

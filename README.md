@@ -1,0 +1,79 @@
+# Drift Watchdog
+
+A self-monitoring ML system that detects data/prediction drift, alerts, retrains on fresh data, and promotes a new model only if it beats the current champion (otherwise rolling back).
+
+## Repository Structure
+
+```text
+drift-watchdog/
+  app/                # FastAPI service, schemas, model loader (Phase 2)
+  monitor/            # Evidently jobs, threshold rules, alerting (Phases 4-6)
+  training/           # Data splitting, training, evaluation, promotion, rollback (Phases 1, 6, 7)
+  simulator/          # Drift injection and stream replay (Phase 9)
+  dashboard/          # Streamlit app (Phase 8)
+  db/                 # PostgreSQL schema and migrations (Phase 3)
+  tests/              # Unit tests, drift-rule tests, API tests
+  docker-compose.yml  # Local stack orchestration
+  .github/workflows/  # CI/CD workflows
+  requirements.txt    # Pinned Python dependencies
+```
+
+## Phase 1: Baseline
+
+- **Dataset:** `Loan_Default.csv` (148,670 raw rows; target `Status`).
+- **Features (22 active features — 7 numeric, 15 categorical; reduced from 25 after the pre-Phase 2 audit below):**
+  - Numeric (7): `loan_amount`, `term`, `property_value`, `income`, `Credit_Score`, `LTV`, `dtir1`
+  - Categorical (15): `loan_limit`, `approv_in_adv`, `loan_type`, `loan_purpose`, `Credit_Worthiness`, `open_credit`, `business_or_commercial`, `Neg_ammortization`, `interest_only`, `occupancy_type`, `total_units`, `credit_type`, `co-applicant_credit_type`, `submission_of_application`, `Region`
+- **Decision threshold (`PREDICTION_THRESHOLD = 0.5` in `training/config.py`):**
+  - Binary predictions (`0` / `1`) use a fixed `0.5` probability threshold (`prob >= 0.5`, e.g., `0.31` -> `0`) across training, validation F1 evaluation, and live serving so Phase 7 champion-vs-challenger F1 comparisons remain consistent.
+- **Three-way split (`training/split_data.py`):**
+  - `data/splits/train.csv` (60%): reference + training set
+  - `data/splits/val.csv` (20%): model selection / validation set
+  - `data/splits/stream_pool.csv` (20%): held-out traffic pool with true labels retained and delayed-label metadata (`label_available_at_idx = stream_request_idx + 500`)
+- **Models & MLflow Tracking (`training/train_baseline.py`):**
+  - Compares Logistic Regression, Random Forest, and XGBoost pipelines in MLflow (`sqlite:///mlflow.db`)
+  - Logs hyperparameters, F1, ROC-AUC, accuracy, precision, recall, and aggregated raw feature importances
+  - Registers versions under `loan-default-model` and sets the `champion` alias via `MlflowClient.set_registered_model_alias`
+
+## Data Audit, Selection Bias & Limitations
+
+1. **Selection bias from complete-case filtering:**
+   - In the raw dataset, `property_value`, `LTV`, and `dtir1` are missing ~41–45% of the time on defaults (`Status=1`) vs. ~0–7% on non-defaults (`Status=0`). Imputing them would leak the target through missingness patterns.
+   - Dropping rows with missing `income`, `property_value`, `LTV`, `dtir1`, or `term` removes **~44.5% of the original defaulters** (36,639 → 20,316 default rows) while keeping ~92.9% of non-defaults (112,031 → 104,092 rows), reducing the overall positive rate from **24.64%** to **16.33%** across 124,408 clean rows.
+   - **Validity constraint:** Because of this selection bias, the baseline model is only valid for loan applications that provide complete numeric records.
+2. **Constant / near-constant columns dropped:**
+   - `year` (single value `2019`), `construction_type` (99.98% `sb`, only 30 `mh` rows), `Secured_by` (99.98% `home`, only 30 `land` rows), and `Security_Type` (99.98% `direct`, only 30 `Indriect` rows) are excluded so they do not pollute drift reports as perpetual "no drift" features.
+3. **Leakage columns dropped:**
+   - `rate_of_interest`, `Interest_rate_spread`, and `Upfront_charges` are missing 99.5–100% of the time for defaults and are excluded as post-decision leakage.
+   - `lump_sum_payment`: in clean data, `lpsm` (2,065 rows) defaults **66.25%** of the time vs. **15.49%** for `not_lpsm` (122,343 rows). Because it behaves as a post-origination payment/workout indicator rather than a clean application-time feature, it is excluded as leakage.
+4. **Sensitive / protected columns (`Gender`, `age`):**
+   - `Gender` and `age` are excluded from model training and serving inputs (`FEATURE_COLUMNS`) to avoid protected-attribute discrimination in underwriting predictions. They are preserved only as non-feature audit columns in the split files for Phase 7 fairness-slice regression checks.
+   - Together with dropping `lump_sum_payment` (leakage) and the 3 near-constant columns (`construction_type`, `Secured_by`, `Security_Type`), this reduces the original 28 non-rate features to **22 active model features** (7 numeric, 15 categorical).
+5. **Non-predictive drift demo feature (`Credit_Score`):**
+   - `Credit_Score` has a near-random single-feature ROC-AUC of **0.5029** on this dataset. It is intentionally kept in `FEATURE_COLUMNS` so the drift simulator can demonstrate the key monitoring principle: **data drift in an unused/weak feature (`Credit_Score`) is a warning sign that does not degrade accuracy, whereas drift in high-impact features (`income`, `LTV`, `dtir1`) causes real performance drops**.
+
+## Phase 3: Prediction Logging (PostgreSQL)
+
+- **Schema ([`db/init.sql`](db/init.sql)):** Initializes `predictions` (primary key `request_id`, UTC `created_at TIMESTAMPTZ`, 22 separate typed feature columns preserving raw strings and `NULL`s, model output, `model_version`, and model-only `latency_ms`, indexed on `created_at` and `model_version`) and `labels` (for delayed true labels joined by `request_id`).
+- **Connection pooling & modes ([`db/logger.py`](db/logger.py)):** Uses SQLAlchemy `QueuePool` (`ON CONFLICT (request_id) DO NOTHING`). Controlled via `PREDICTION_LOGGING_MODE` (`background` default via FastAPI `BackgroundTasks`, `sync`, or `off` for Phase 10 latency benchmarks).
+- **Stream replay ([`simulator/replay.py`](simulator/replay.py)):** Replays rows from `data/splits/stream_pool.csv` to `POST /predict` with deterministic `request_id` values.
+- **Environment setup:** Copy `.env.example` to `.env` before running `docker compose up -d --build`.
+
+## Phase 4: Drift Monitoring (Evidently 0.7.23)
+
+- **Scheduled monitor ([`monitor/drift_job.py`](monitor/drift_job.py), `monitor` Docker service):** Polls PostgreSQL for unprocessed rows since the latest `window_end` in `drift_runs` (default `DRIFT_WINDOW_SIZE=1000`, `DRIFT_MIN_ROWS=500`, `DRIFT_INTERVAL_SECONDS=30`) so restarts never reprocess old windows.
+- **Reference data:**
+  - **Input features (22 columns):** Compared against `data/splits/train.csv`.
+  - **Prediction drift (`default_probability`):** Compared against validation-set predictions (`data/splits/val.csv`) cached per `model_version` — not training predictions, which would be overconfident and cause false alarms.
+- **Drift methods (chosen over KS to avoid over-firing on large windows):**
+  - Numeric features & `default_probability`: **Wasserstein distance** (`num_method="wasserstein"`, threshold `0.1`).
+  - Categorical features: **Jensen-Shannon divergence** (`cat_method="jensenshannon"`, threshold `0.1`).
+- **Storage & Reports:** Writes run summaries to `drift_runs`, long-format per-feature scores to `feature_drift_scores`, and interactive Evidently HTML reports to the shared `drift_reports` volume (`/reports`, retaining the newest `DRIFT_MAX_HTML_REPORTS=20` timestamped reports).
+- **Replay support (`simulator/replay.py`):** Supports `--shuffle --seed <N>` to replay shuffled passes with fresh `request_id` values for multi-window Phase 5 threshold tuning.
+
+## Limitations
+
+- **`POST /reload` has no authentication:** Acceptable for local development and portfolio demos; in production, administrative reload/promotion endpoints must be protected with authentication and RBAC.
+- **Prediction logging failures are non-fatal:** If PostgreSQL is unavailable, [`PostgresPredictionLogger`](db/logger.py) catches the error, increments the `failed` counter exposed on `/health`, and continues serving `/predict` so database outages never take down inference.
+- **Complete-case validity:** As noted in the selection-bias section above, the model is trained and calibrated only on complete-numeric loan applications (`16.33%` base default rate vs. `24.64%` raw).
+

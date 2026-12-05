@@ -1,0 +1,22 @@
+# Core data & ML
+numpy==2.5.4
+pandas==2.3.2
+scipy==1.16.3
+scikit-learn==1.8.0
+xgboost==3.4.1
+
+# Experiment tracking & model registry (uses aliases: champion, challenger)
+mlflow==3.18.0
+
+# Drift detection (pinned to 0.7.x Report API; old evidently.dashboard removed in 0.3.0)
+evidently==0.7.23
+plotly==5.24.1
+
+# Serving, database, dashboard & testing
+fastapi==0.141.1
+uvicorn==0.34.0
+SQLAlchemy==2.0.36
+psycopg2-binary==2.9.12
+streamlit==1.58.0
+pytest==9.1.1
+
