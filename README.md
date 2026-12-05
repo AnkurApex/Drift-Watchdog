@@ -71,6 +71,11 @@ drift-watchdog/
 - **Storage & Reports:** Writes run summaries to `drift_runs`, long-format per-feature scores to `feature_drift_scores`, and interactive Evidently HTML reports to the shared `drift_reports` volume (`/reports`, retaining the newest `DRIFT_MAX_HTML_REPORTS=20` timestamped reports).
 - **Replay support (`simulator/replay.py`):** Supports `--shuffle --seed <N>` to replay shuffled passes with fresh `request_id` values for multi-window Phase 5 threshold tuning.
 
+## Phase 5: Threshold Tuning & Decision Rules
+
+- **Pure decision rules ([`monitor/rules.py`](monitor/rules.py)):** Combines per-feature threshold (`0.10`), minimum feature count (`K=1`), importance-weighted cutoff (`min_weighted_drift=0.015` from `artifacts/feature_importances.json`), and consecutive persistence (`M=3` windows read from PostgreSQL `drift_runs` so container restarts preserve streak state).
+- **Offline threshold study ([`monitor/threshold_study.py`](monitor/threshold_study.py), [`docs/threshold_study.md`](docs/threshold_study.md)):** Tuned across `480` stable windows (`20` shuffled passes) and `11` shift scenarios (numeric, categorical, multi-feature, sudden/gradual) using a `500`-row hop matching `DRIFT_MIN_ROWS` and real AUC-drop damage (`> 2σ = 0.0392`); selected **`weighted_0.015_t0.10_M3`** (`0/480` false alarms, `1500 reqs` median delay on actionable shifts, `0/2` missed actionable shifts, and avoids `Credit_Score` noise).
+
 ## Limitations
 
 - **`POST /reload` has no authentication:** Acceptable for local development and portfolio demos; in production, administrative reload/promotion endpoints must be protected with authentication and RBAC.

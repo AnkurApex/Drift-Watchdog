@@ -107,3 +107,10 @@ DRIFT_INTERVAL_SECONDS = int(os.getenv("DRIFT_INTERVAL_SECONDS", "60"))
 DRIFT_MAX_HTML_REPORTS = int(os.getenv("DRIFT_MAX_HTML_REPORTS", "20"))
 DRIFT_NUM_METHOD = "wasserstein"
 DRIFT_CAT_METHOD = "jensenshannon"
+
+# Phase 5 tuned drift decision rule
+DRIFT_RULE_NAME = os.getenv("DRIFT_RULE_NAME", "weighted_0.015_t0.10_M3")
+DRIFT_FEATURE_THRESHOLD = float(os.getenv("DRIFT_FEATURE_THRESHOLD", "0.10"))
+DRIFT_MIN_FEATURES = int(os.getenv("DRIFT_MIN_FEATURES", "1"))
+DRIFT_CONSECUTIVE_WINDOWS = int(os.getenv("DRIFT_CONSECUTIVE_WINDOWS", "3"))
+DRIFT_MIN_WEIGHTED = float(os.getenv("DRIFT_MIN_WEIGHTED", "0.015"))

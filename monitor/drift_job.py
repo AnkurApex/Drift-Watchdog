@@ -31,14 +31,21 @@ from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine
 
 from db.logger import DB_COLUMN_TO_FEATURE, FEATURE_TO_DB_COLUMN, build_database_url
+from monitor.rules import RuleParams, check_consecutive, evaluate_window, load_feature_importances
 from training.config import (
+    ARTIFACTS_DIR,
     CATEGORICAL_FEATURES,
     CHAMPION_ALIAS,
     DRIFT_CAT_METHOD,
+    DRIFT_CONSECUTIVE_WINDOWS,
+    DRIFT_FEATURE_THRESHOLD,
     DRIFT_INTERVAL_SECONDS,
     DRIFT_MAX_HTML_REPORTS,
+    DRIFT_MIN_FEATURES,
     DRIFT_MIN_ROWS,
+    DRIFT_MIN_WEIGHTED,
     DRIFT_NUM_METHOD,
+    DRIFT_RULE_NAME,
     DRIFT_WINDOW_SIZE,
     FEATURE_COLUMNS,
     MLFLOW_TRACKING_URI,
@@ -68,9 +75,19 @@ _DRIFT_DDL_STATEMENTS = [
         drifted_features_share DOUBLE PRECISION NOT NULL,
         prediction_drift_score DOUBLE PRECISION,
         prediction_drifted BOOLEAN,
+        weighted_drift DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+        single_window_triggered BOOLEAN NOT NULL DEFAULT FALSE,
+        consecutive_count INTEGER NOT NULL DEFAULT 0,
+        rule_triggered BOOLEAN NOT NULL DEFAULT FALSE,
+        rule_name TEXT NOT NULL DEFAULT '',
         report_path TEXT NOT NULL
     );
     """,
+    "ALTER TABLE drift_runs ADD COLUMN IF NOT EXISTS weighted_drift DOUBLE PRECISION NOT NULL DEFAULT 0.0;",
+    "ALTER TABLE drift_runs ADD COLUMN IF NOT EXISTS single_window_triggered BOOLEAN NOT NULL DEFAULT FALSE;",
+    "ALTER TABLE drift_runs ADD COLUMN IF NOT EXISTS consecutive_count INTEGER NOT NULL DEFAULT 0;",
+    "ALTER TABLE drift_runs ADD COLUMN IF NOT EXISTS rule_triggered BOOLEAN NOT NULL DEFAULT FALSE;",
+    "ALTER TABLE drift_runs ADD COLUMN IF NOT EXISTS rule_name TEXT NOT NULL DEFAULT '';",
     """
     CREATE INDEX IF NOT EXISTS idx_drift_runs_window_end
         ON drift_runs (window_end DESC);
@@ -302,6 +319,25 @@ def compute_drift_report(
     return summary, feature_rows, feature_snapshot
 
 
+def fetch_prior_window_hits(engine: Engine, limit: int) -> list[bool]:
+    """Read the last `limit` single-window flags in chronological order from drift_runs."""
+    if limit <= 0:
+        return []
+    with engine.connect() as conn:
+        rows = conn.execute(
+            text(
+                """
+                SELECT single_window_triggered
+                FROM drift_runs
+                ORDER BY window_end DESC
+                LIMIT :limit
+                """
+            ),
+            {"limit": limit},
+        ).scalars().all()
+    return [bool(flag) for flag in reversed(rows)]
+
+
 def store_drift_results(
     engine: Engine,
     window_start: datetime,
@@ -324,6 +360,11 @@ def store_drift_results(
             drifted_features_share,
             prediction_drift_score,
             prediction_drifted,
+            weighted_drift,
+            single_window_triggered,
+            consecutive_count,
+            rule_triggered,
+            rule_name,
             report_path
         )
         VALUES (
@@ -335,6 +376,11 @@ def store_drift_results(
             :drifted_features_share,
             :prediction_drift_score,
             :prediction_drifted,
+            :weighted_drift,
+            :single_window_triggered,
+            :consecutive_count,
+            :rule_triggered,
+            :rule_name,
             :report_path
         )
         RETURNING run_id
@@ -376,6 +422,11 @@ def store_drift_results(
                     "drifted_features_share": summary["drifted_features_share"],
                     "prediction_drift_score": summary["prediction_drift_score"],
                     "prediction_drifted": summary["prediction_drifted"],
+                    "weighted_drift": summary.get("weighted_drift", 0.0),
+                    "single_window_triggered": summary.get("single_window_triggered", False),
+                    "consecutive_count": summary.get("consecutive_count", 0),
+                    "rule_triggered": summary.get("rule_triggered", False),
+                    "rule_name": summary.get("rule_name", ""),
                     "report_path": report_path,
                 },
             ).scalar_one()
@@ -441,6 +492,41 @@ def run_drift_check(
             pred_reference_df=pred_ref_df,
         )
 
+        rule_params = RuleParams(
+            name=DRIFT_RULE_NAME,
+            feature_threshold=DRIFT_FEATURE_THRESHOLD,
+            min_drifted_features=DRIFT_MIN_FEATURES,
+            consecutive_windows=DRIFT_CONSECUTIVE_WINDOWS,
+            min_weighted_drift=DRIFT_MIN_WEIGHTED,
+        )
+        imp_path = ARTIFACTS_DIR / "feature_importances.json"
+        importances = load_feature_importances(imp_path) if imp_path.exists() else {}
+        scores_map = {
+            r["feature_name"]: float(r["drift_score"])
+            for r in feature_rows
+            if r["feature_type"] != "prediction"
+        }
+        eval_res = evaluate_window(
+            scores_map,
+            importances,
+            rule_params,
+            prediction_score=summary["prediction_drift_score"],
+        )
+        prior_hits = fetch_prior_window_hits(engine, limit=max(rule_params.consecutive_windows - 1, 0))
+        consecutive_count, rule_triggered = check_consecutive(
+            prior_hits + [eval_res.window_passed_single],
+            rule_params.consecutive_windows,
+        )
+        summary.update(
+            {
+                "weighted_drift": eval_res.weighted_drift,
+                "single_window_triggered": eval_res.window_passed_single,
+                "consecutive_count": consecutive_count,
+                "rule_triggered": rule_triggered,
+                "rule_name": rule_params.name,
+            }
+        )
+
         reports_dir.mkdir(parents=True, exist_ok=True)
         ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         report_file = reports_dir / f"drift_report_{ts}.html"
@@ -471,6 +557,11 @@ def run_drift_check(
             "drifted_features_share": summary["drifted_features_share"],
             "prediction_drift_score": summary["prediction_drift_score"],
             "prediction_drifted": summary["prediction_drifted"],
+            "weighted_drift": summary["weighted_drift"],
+            "single_window_triggered": summary["single_window_triggered"],
+            "consecutive_count": summary["consecutive_count"],
+            "rule_triggered": summary["rule_triggered"],
+            "rule_name": summary["rule_name"],
             "drifted_columns": drifted_names,
             "report_path": str(report_file),
         }

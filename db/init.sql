@@ -64,6 +64,11 @@ CREATE TABLE IF NOT EXISTS drift_runs (
     drifted_features_share DOUBLE PRECISION NOT NULL,
     prediction_drift_score DOUBLE PRECISION,
     prediction_drifted BOOLEAN,
+    weighted_drift DOUBLE PRECISION NOT NULL DEFAULT 0.0,
+    single_window_triggered BOOLEAN NOT NULL DEFAULT FALSE,
+    consecutive_count INTEGER NOT NULL DEFAULT 0,
+    rule_triggered BOOLEAN NOT NULL DEFAULT FALSE,
+    rule_name TEXT NOT NULL DEFAULT '',
     report_path TEXT NOT NULL
 );
 
