@@ -24,7 +24,11 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from monitor.drift_job import load_version_monitoring_artifacts, maybe_auto_rollback_promoted
+from monitor.drift_job import (
+    _fetch_active_champion_perf_baselines,
+    load_version_monitoring_artifacts,
+    maybe_auto_rollback_promoted,
+)
 from training.config import (
     CHAMPION_ALIAS,
     FEATURE_COLUMNS,
@@ -475,6 +479,19 @@ def test_auto_rollback_triggers_when_post_promo_f1_drops_below_2sigma(tmp_path: 
     assert rb is not None
     assert rb["to_version"] == "3"
     mock_rb.assert_called_once()
+
+    # Promoted champion rolling perf guard compares against its own holdout AUC/F1
+    mock_promo_conn = MagicMock()
+    mock_promo_conn.execute.return_value.mappings.return_value.first.return_value = {
+        "event_type": "promoted",
+        "champion_version": "12",
+        "metrics": {"holdout_roc_auc": 0.6962, "holdout_f1": 0.3620},
+    }
+    mock_promo_engine = MagicMock()
+    mock_promo_engine.connect.return_value.__enter__.return_value = mock_promo_conn
+    b_auc, b_f1 = _fetch_active_champion_perf_baselines(mock_promo_engine, "12")
+    assert b_auc == pytest.approx(0.6962)
+    assert b_f1 == pytest.approx(0.3620)
 
 
 @pytest.mark.integration

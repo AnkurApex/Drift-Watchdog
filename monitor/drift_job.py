@@ -477,6 +477,33 @@ def _fetch_latest_champion_transition_at(engine: Engine) -> Optional[datetime]:
         return None
 
 
+def _fetch_active_champion_perf_baselines(
+    engine: Engine, active_version: str
+) -> tuple[float, float]:
+    """Return active champion's holdout (auc, f1) if promoted, else baseline defaults."""
+    try:
+        with engine.connect() as conn:
+            row = conn.execute(
+                text(
+                    """
+                    SELECT event_type, champion_version, metrics
+                    FROM model_events
+                    WHERE event_type IN ('promoted', 'rolled_back')
+                    ORDER BY event_id DESC
+                    LIMIT 1
+                    """
+                )
+            ).mappings().first()
+        if row and row["event_type"] == "promoted" and str(row["champion_version"]) == str(active_version):
+            metrics = row["metrics"] or {}
+            b_auc = float(metrics.get("holdout_roc_auc", BASELINE_AUC_MEAN))
+            b_f1 = float(metrics.get("holdout_f1", BASELINE_F1_MEAN))
+            return b_auc, b_f1
+    except SQLAlchemyError:
+        pass
+    return BASELINE_AUC_MEAN, BASELINE_F1_MEAN
+
+
 def fetch_prior_window_hits(
     engine: Engine,
     limit: int,
@@ -558,6 +585,8 @@ def compute_rolling_performance(
     alert_min_labels: int = ROLLING_PERF_ALERT_MIN_LABELS,
     model_version: Optional[str] = None,
     since: Optional[datetime] = None,
+    baseline_auc: float = BASELINE_AUC_MEAN,
+    baseline_f1: float = BASELINE_F1_MEAN,
 ) -> dict[str, Any]:
     """Compute rolling AUC and F1 over the latest `window` labelled predictions."""
     conditions: list[str] = []
@@ -601,8 +630,8 @@ def compute_rolling_performance(
         auc_val = round(float(roc_auc_score(y_true, y_prob)), 4)
     f1_val = round(float(f1_score(y_true, y_pred, zero_division=0)), 4)
 
-    auc_floor = BASELINE_AUC_MEAN - 2.0 * BASELINE_AUC_STD
-    f1_floor = BASELINE_F1_MEAN - 2.0 * BASELINE_F1_STD
+    auc_floor = baseline_auc - 2.0 * BASELINE_AUC_STD
+    f1_floor = baseline_f1 - 2.0 * BASELINE_F1_STD
     degraded = n_labels >= alert_min_labels and (
         (auc_val is not None and auc_val < auc_floor) or (f1_val < f1_floor)
     )
@@ -1050,10 +1079,13 @@ def run_drift_check(
             prior_hits + [eval_res.window_passed_single],
             rule_params.consecutive_windows,
         )
+        base_auc, base_f1 = _fetch_active_champion_perf_baselines(engine, active_version)
         rolling_perf = compute_rolling_performance(
             engine,
             model_version=active_version if last_transition_at is not None else None,
             since=last_transition_at,
+            baseline_auc=base_auc,
+            baseline_f1=base_f1,
         )
         alert_condition = bool(rule_triggered or rolling_perf["perf_degraded"])
         effective_rule_name = rule_params.name

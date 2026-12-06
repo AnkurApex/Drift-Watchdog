@@ -29,6 +29,8 @@ from training.config import (
     ID_COLUMN,
     MLFLOW_TRACKING_URI,
     NUMERIC_FEATURES,
+    PROMOTE_BOOTSTRAP_RESAMPLES,
+    RANDOM_STATE,
     REGISTERED_MODEL_NAME,
     RETRAIN_RECENT_ROWS,
     STREAM_SPLIT_PATH,
@@ -43,9 +45,14 @@ def run_null_study(
     cycles: int = 30,
     recent_rows: int = RETRAIN_RECENT_ROWS,
     base_seed: int = 2000,
-    out_json: Path = ARTIFACTS_DIR / "null_study_results.json",
+    scenario: str = "stable",
+    pre_stable_rows: int = 1000,
+    out_json: Path | None = None,
 ) -> dict[str, Any]:
-    """Run `cycles` stable retrain + `evaluate_and_promote(..., dry_run=True)` cycles."""
+    """Run `cycles` retrain + `evaluate_and_promote(..., dry_run=True)` cycles."""
+    if out_json is None:
+        fname = "power_study_results.json" if scenario == "multi" else "null_study_results.json"
+        out_json = ARTIFACTS_DIR / fname
     source_uri = os.getenv("MLFLOW_TRACKING_URI", MLFLOW_TRACKING_URI)
     src_client = MlflowClient(tracking_uri=source_uri)
     champ_mv = src_client.get_model_version_by_alias(REGISTERED_MODEL_NAME, CHAMPION_ALIAS)
@@ -91,8 +98,16 @@ def run_null_study(
         for idx in range(cycles):
             seed = base_seed + idx
             sample_df = stream_df.sample(n=recent_rows, random_state=seed).reset_index(drop=True)
+            if scenario == "multi":
+                shift_start = min(max(0, pre_stable_rows), len(sample_df))
+                sample_df.loc[shift_start:, "income"] = sample_df.loc[shift_start:, "income"] * 1.8
+                sample_df.loc[shift_start:, "loan_amount"] = sample_df.loc[shift_start:, "loan_amount"] * 1.6
+                sample_df.loc[shift_start:, "LTV"] = sample_df.loc[shift_start:, "LTV"] * 1.4
+            elif scenario != "stable":
+                raise ValueError(f"Unsupported scenario: {scenario}")
+
             sample_df["request_id"] = [
-                f"null-c{idx}-loan-{int(r[ID_COLUMN])}-idx-{int(r['stream_request_idx'])}"
+                f"{scenario}-c{idx}-loan-{int(r[ID_COLUMN])}-idx-{int(r['stream_request_idx'])}"
                 for _, r in sample_df.iterrows()
             ]
             sample_df["created_at"] = pd.date_range("2026-12-06T00:00:00Z", periods=len(sample_df), freq="s")
@@ -117,7 +132,8 @@ def run_null_study(
                     tracking_uri=db_uri,
                     challenger_version=retrain_res["challenger_version"],
                     dry_run=True,
-                    bootstrap_seed=seed,
+                    n_bootstrap=PROMOTE_BOOTSTRAP_RESAMPLES,
+                    bootstrap_seed=RANDOM_STATE,
                 )
 
             cycle_rows.append(
@@ -140,13 +156,17 @@ def run_null_study(
                 flush=True,
             )
 
-    false_promos = sum(1 for r in cycle_rows if r["approved"])
+    approved_count = sum(1 for r in cycle_rows if r["approved"])
     f1_diffs = [float(r["f1_diff"]) for r in cycle_rows if r["f1_diff"] is not None]
+    rate_key = "promotion_rate" if scenario != "stable" else "false_promotion_rate"
+    count_key = "promotions" if scenario != "stable" else "false_promotions"
     summary = {
+        "scenario": scenario,
         "cycles": cycles,
         "recent_rows": recent_rows,
-        "false_promotions": false_promos,
-        "false_promotion_rate": round(false_promos / max(cycles, 1), 4),
+        "pre_stable_rows": pre_stable_rows if scenario == "multi" else 0,
+        count_key: approved_count,
+        rate_key: round(approved_count / max(cycles, 1), 4),
         "mean_f1_diff": round(float(np.mean(f1_diffs)), 6) if f1_diffs else None,
         "min_f1_diff": round(float(np.min(f1_diffs)), 6) if f1_diffs else None,
         "max_f1_diff": round(float(np.max(f1_diffs)), 6) if f1_diffs else None,
@@ -158,12 +178,20 @@ def run_null_study(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run N null-distribution retrain + dry-run gate cycles.")
+    parser = argparse.ArgumentParser(description="Run N null or power-study retrain + dry-run gate cycles.")
     parser.add_argument("--cycles", type=int, default=30)
     parser.add_argument("--recent-rows", type=int, default=RETRAIN_RECENT_ROWS)
     parser.add_argument("--base-seed", type=int, default=2000)
+    parser.add_argument("--scenario", choices=["stable", "multi"], default="stable")
+    parser.add_argument("--pre-stable-rows", type=int, default=1000)
     args = parser.parse_args()
-    summary = run_null_study(cycles=args.cycles, recent_rows=args.recent_rows, base_seed=args.base_seed)
+    summary = run_null_study(
+        cycles=args.cycles,
+        recent_rows=args.recent_rows,
+        base_seed=args.base_seed,
+        scenario=args.scenario,
+        pre_stable_rows=args.pre_stable_rows,
+    )
     print(json.dumps({k: v for k, v in summary.items() if k != "results"}, indent=2))
 
 

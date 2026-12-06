@@ -154,7 +154,7 @@ def test_guards_block_insufficient_labels_and_cooldown() -> None:
 
     with (
         patch("training.retrain.MlflowClient", return_value=mock_client),
-        patch("training.retrain.fetch_recent_labelled_predictions", return_value=_make_synthetic_df(1500)),
+        patch("training.retrain.fetch_recent_labelled_predictions", return_value=_make_synthetic_df(2500)),
         patch("training.retrain.count_requests_since_last_retrain", return_value=500),
         patch("training.retrain.log_model_event", side_effect=lambda **kw: events.append(kw) or 1),
         patch("training.retrain.train_challenger") as mock_train,
