@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sys
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -252,6 +253,22 @@ def train_and_log_baselines(
             imp_file = artifacts_dir / f"{spec.name}_feature_importances.json"
             imp_file.write_text(json.dumps(importances, indent=2), encoding="utf-8")
             mlflow.log_artifact(str(imp_file), artifact_path="feature_importances")
+
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                tmp = Path(tmp_dir)
+                canon_imp = tmp / "feature_importances.json"
+                canon_imp.write_text(json.dumps(importances, indent=2), encoding="utf-8")
+                mlflow.log_artifact(str(canon_imp), artifact_path="feature_importances")
+
+                feat_ref = tmp / "feature_reference.csv"
+                X_train.to_csv(feat_ref, index=False)
+                mlflow.log_artifact(str(feat_ref), artifact_path="reference_data")
+
+                pred_ref = tmp / "prediction_reference.csv"
+                pd.DataFrame({"default_probability": val_probs.astype("float64")}).to_csv(
+                    pred_ref, index=False
+                )
+                mlflow.log_artifact(str(pred_ref), artifact_path="reference_data")
 
             input_example = X_train.head(5)
             signature = infer_signature(input_example, pipeline.predict_proba(input_example))

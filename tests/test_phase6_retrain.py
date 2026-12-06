@@ -121,10 +121,16 @@ def test_telegram_failure_and_missing_token_never_crash() -> None:
     assert ok_http is False
     assert "HTTP 500" in str(err_http)
 
-    with patch("monitor.alerts.requests.post", side_effect=requests.Timeout("timed out")):
-        ok_exc, err_exc = send_telegram("tok", "123", msg)
+    secret_tok = "123456:ABCdefSECRETtokenXYZ"
+    with patch(
+        "monitor.alerts.requests.post",
+        side_effect=requests.Timeout(f"https://api.telegram.org/bot{secret_tok}/sendMessage timed out"),
+    ):
+        ok_exc, err_exc = send_telegram(secret_tok, "123", msg)
     assert ok_exc is False
     assert "timed out" in str(err_exc)
+    assert secret_tok not in str(err_exc)
+    assert "REDACTED" in str(err_exc)
 
 
 def test_guards_block_insufficient_labels_and_cooldown() -> None:
@@ -189,6 +195,24 @@ def test_build_training_set_reserves_newest_holdout_by_time() -> None:
     assert holdout_ids == [f"req-{i:04d}" for i in range(70, 100)]
     # 70 recent train rows + 50 old sampled rows = 120 rows
     assert len(train_comb) == 120
+
+    # Repeated replay LoanIDs cannot leak across train and holdout
+    dup_df = _make_synthetic_df(40, seed=3)
+    # Assign 20 unique loans repeated twice (early pass + late pass)
+    dup_df["request_id"] = [f"p1-loan-{1000 + (i % 20)}-idx-{i % 20}" for i in range(40)]
+    comb_dup, hold_dup, hold_dup_ids = build_training_set(
+        recent_df=dup_df,
+        old_train_df=old_df,
+        holdout_frac=0.3,
+        old_sample_size=0,
+    )
+    from simulator.release_labels import extract_loan_id
+
+    hold_loans = {extract_loan_id(rid) for rid in hold_dup_ids}
+    # All repeated rows for holdout loans are excluded from recent_train (6 holdout loans => 28 train rows, 6 holdout)
+    assert len(hold_loans) == 6
+    assert len(hold_dup) == 6
+    assert len(comb_dup) == 40 - 12
 
 
 def test_train_challenger_registers_challenger_and_preserves_champion(tmp_path: Path) -> None:

@@ -94,6 +94,7 @@ services:
       - ./artifacts:/workspace/artifacts:ro
     environment:
       - MLFLOW_TRACKING_URI=http://mlflow:5000
+      - API_URL=http://api:8000
       - MLFLOW_DISABLE_AGENT_HINT=1
       - DO_NOT_TRACK=1
       - EVIDENTLY_DISABLE_TELEMETRY=1

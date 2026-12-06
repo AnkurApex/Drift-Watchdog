@@ -24,7 +24,10 @@ from training.config import FEATURE_COLUMNS, ID_COLUMN, NUMERIC_FEATURES, STREAM
 def row_to_payload(
     row: dict[str, Any],
     income_multiplier: float = 1.0,
+    loan_amount_multiplier: float = 1.0,
+    ltv_multiplier: float = 1.0,
     credit_score_shift: float = 0.0,
+    loan_type_override: str | None = None,
     request_id_prefix: str = "",
     sequence_idx: int | None = None,
 ) -> dict[str, Any]:
@@ -43,11 +46,18 @@ def row_to_payload(
             num_val = float(val)
             if col == "income" and income_multiplier != 1.0:
                 num_val = round(num_val * income_multiplier, 2)
+            elif col == "loan_amount" and loan_amount_multiplier != 1.0:
+                num_val = round(num_val * loan_amount_multiplier, 2)
+            elif col == "LTV" and ltv_multiplier != 1.0:
+                num_val = round(num_val * ltv_multiplier, 4)
             elif col == "Credit_Score" and credit_score_shift != 0.0:
                 num_val = max(300.0, min(900.0, num_val + credit_score_shift))
             payload[col] = num_val
         else:
-            payload[col] = str(val)
+            if col == "loan_type" and loan_type_override is not None:
+                payload[col] = loan_type_override
+            else:
+                payload[col] = str(val)
     return payload
 
 
@@ -87,7 +97,10 @@ def replay_stream(
     workers: int = 4,
     timeout: float = 10.0,
     income_multiplier: float = 1.0,
+    loan_amount_multiplier: float = 1.0,
+    ltv_multiplier: float = 1.0,
     credit_score_shift: float = 0.0,
+    loan_type_type2_prob: float | None = None,
     request_id_prefix: str = "",
     shuffle: bool = False,
     seed: int | None = None,
@@ -100,27 +113,29 @@ def replay_stream(
         full_df = pd.read_csv(stream_path)
         df = full_df.sample(n=limit, replace=(limit > len(full_df)), random_state=seed).reset_index(drop=True)
         effective_prefix = request_id_prefix or f"shuf-{seed if seed is not None else int(time.time())}"
-        payloads = [
-            row_to_payload(
-                rec,
-                income_multiplier=income_multiplier,
-                credit_score_shift=credit_score_shift,
-                request_id_prefix=effective_prefix,
-                sequence_idx=idx,
-            )
-            for idx, rec in enumerate(df.to_dict(orient="records"))
-        ]
     else:
         df = pd.read_csv(stream_path, skiprows=range(1, offset + 1), nrows=limit)
-        payloads = [
-            row_to_payload(
-                rec,
-                income_multiplier=income_multiplier,
-                credit_score_shift=credit_score_shift,
-                request_id_prefix=request_id_prefix,
-            )
-            for rec in df.to_dict(orient="records")
-        ]
+        effective_prefix = request_id_prefix
+
+    rng = np.random.default_rng(seed if seed is not None else 42)
+    override_mask = (
+        rng.random(len(df)) < float(loan_type_type2_prob)
+        if loan_type_type2_prob is not None
+        else np.zeros(len(df), dtype=bool)
+    )
+    payloads = [
+        row_to_payload(
+            rec,
+            income_multiplier=income_multiplier,
+            loan_amount_multiplier=loan_amount_multiplier,
+            ltv_multiplier=ltv_multiplier,
+            credit_score_shift=credit_score_shift,
+            loan_type_override="type2" if override_mask[idx] else None,
+            request_id_prefix=effective_prefix,
+            sequence_idx=idx if shuffle else None,
+        )
+        for idx, rec in enumerate(df.to_dict(orient="records"))
+    ]
 
     t0 = time.perf_counter()
     workers = max(1, workers)
@@ -165,7 +180,10 @@ def main() -> None:
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--timeout", type=float, default=10.0)
     parser.add_argument("--income-multiplier", type=float, default=1.0)
+    parser.add_argument("--loan-amount-multiplier", type=float, default=1.0)
+    parser.add_argument("--ltv-multiplier", type=float, default=1.0)
     parser.add_argument("--credit-score-shift", type=float, default=0.0)
+    parser.add_argument("--loan-type-type2-prob", type=float, default=None)
     parser.add_argument("--request-id-prefix", default="")
     parser.add_argument("--shuffle", action="store_true")
     parser.add_argument("--seed", type=int, default=None)
@@ -178,7 +196,10 @@ def main() -> None:
         workers=args.workers,
         timeout=args.timeout,
         income_multiplier=args.income_multiplier,
+        loan_amount_multiplier=args.loan_amount_multiplier,
+        ltv_multiplier=args.ltv_multiplier,
         credit_score_shift=args.credit_score_shift,
+        loan_type_type2_prob=args.loan_type_type2_prob,
         request_id_prefix=args.request_id_prefix,
         shuffle=args.shuffle,
         seed=args.seed,

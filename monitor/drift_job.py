@@ -27,20 +27,27 @@ import mlflow.sklearn
 import pandas as pd
 from evidently import DataDefinition, Dataset, Report
 from evidently.presets import DataDriftPreset
+from mlflow import MlflowClient
+from mlflow.exceptions import MlflowException
 from sklearn.metrics import f1_score, roc_auc_score
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine
+from sqlalchemy.exc import SQLAlchemyError
 
 from db.logger import DB_COLUMN_TO_FEATURE, FEATURE_TO_DB_COLUMN, build_database_url
 from monitor.alerts import format_message, next_episode_state, send_telegram
 from monitor.rules import RuleParams, check_consecutive, evaluate_window, load_feature_importances
 from training.config import (
+    API_URL,
     ARTIFACTS_DIR,
+    AUTO_PROMOTE_CHALLENGER,
+    AUTO_ROLLBACK_MIN_LABELS,
     BASELINE_AUC_MEAN,
     BASELINE_AUC_STD,
     BASELINE_F1_MEAN,
     BASELINE_F1_STD,
     CATEGORICAL_FEATURES,
+    CHALLENGER_ALIAS,
     CHAMPION_ALIAS,
     DRIFT_CAT_METHOD,
     DRIFT_CONSECUTIVE_WINDOWS,
@@ -54,17 +61,22 @@ from training.config import (
     DRIFT_RULE_NAME,
     DRIFT_WINDOW_SIZE,
     FEATURE_COLUMNS,
+    MAX_EPISODE_RETRAIN_ATTEMPTS,
     MLFLOW_TRACKING_URI,
     NUMERIC_FEATURES,
     PREDICTION_THRESHOLD,
     REGISTERED_MODEL_NAME,
     REPORTS_DIR,
+    RETRAIN_COOLDOWN_REQUESTS,
+    ROLLING_PERF_ALERT_MIN_LABELS,
     ROLLING_PERF_MIN_LABELS,
     ROLLING_PERF_WINDOW,
     TRAIN_SPLIT_PATH,
     VAL_SPLIT_PATH,
 )
-from training.retrain import retrain_from_db
+from training.promote import evaluate_and_promote
+from training.retrain import count_requests_since_last_retrain, log_model_event, retrain_from_db
+from training.rollback import rollback_champion
 
 logging.basicConfig(
     level=logging.INFO,
@@ -270,6 +282,80 @@ def load_validation_prediction_reference(
     return ref_preds
 
 
+def resolve_champion_version(
+    fallback_version: str,
+    tracking_uri: Optional[str] = None,
+    model_name: str = REGISTERED_MODEL_NAME,
+    champion_alias: str = CHAMPION_ALIAS,
+) -> tuple[str, Optional[str]]:
+    """Return active @champion `(version, run_id)` from MLflow, or `(fallback, None)`."""
+    uri = tracking_uri or os.getenv("MLFLOW_TRACKING_URI", MLFLOW_TRACKING_URI)
+    try:
+        client = MlflowClient(tracking_uri=uri)
+        mv = client.get_model_version_by_alias(model_name, champion_alias)
+        return str(mv.version), str(mv.run_id)
+    except Exception as exc:
+        logger.debug("Using fallback version v%s (%s)", fallback_version, exc)
+        return str(fallback_version), None
+
+
+def load_version_monitoring_artifacts(
+    model_version: str,
+    run_id: Optional[str],
+    train_path: Path = TRAIN_SPLIT_PATH,
+    val_path: Path = VAL_SPLIT_PATH,
+    tracking_uri: Optional[str] = None,
+    reports_dir: Path = REPORTS_DIR,
+    artifacts_dir: Path = ARTIFACTS_DIR,
+) -> tuple[pd.DataFrame, pd.DataFrame, dict[str, float]]:
+    """Load version-specific reference features, prediction reference, and importances."""
+    version_cache = reports_dir / "cache" / f"v{model_version}"
+    version_cache.mkdir(parents=True, exist_ok=True)
+    feat_cache = version_cache / "feature_reference.csv"
+    pred_cache = version_cache / "prediction_reference.csv"
+    imp_cache = version_cache / "feature_importances.json"
+
+    if run_id is not None and not (feat_cache.exists() and pred_cache.exists() and imp_cache.exists()):
+        uri = tracking_uri or os.getenv("MLFLOW_TRACKING_URI", MLFLOW_TRACKING_URI)
+        try:
+            client = MlflowClient(tracking_uri=uri)
+            if not feat_cache.exists():
+                dl_feat = client.download_artifacts(run_id, "reference_data/feature_reference.csv")
+                feat_cache.write_bytes(Path(dl_feat).read_bytes())
+            if not pred_cache.exists():
+                dl_pred = client.download_artifacts(run_id, "reference_data/prediction_reference.csv")
+                pred_cache.write_bytes(Path(dl_pred).read_bytes())
+            if not imp_cache.exists():
+                dl_imp = client.download_artifacts(run_id, "feature_importances/feature_importances.json")
+                imp_cache.write_bytes(Path(dl_imp).read_bytes())
+        except Exception as exc:
+            logger.debug("Versioned MLflow artifacts unavailable for v%s (%s); using fallbacks.", model_version, exc)
+
+    if feat_cache.exists():
+        ref_df = pd.read_csv(feat_cache, usecols=FEATURE_COLUMNS)
+        ref_df[NUMERIC_FEATURES] = ref_df[NUMERIC_FEATURES].astype("float64")
+    else:
+        ref_df = load_feature_reference(train_path=train_path)
+
+    if pred_cache.exists():
+        pred_ref_df = pd.read_csv(pred_cache)
+    else:
+        pred_ref_df = load_validation_prediction_reference(
+            model_version=model_version,
+            val_path=val_path,
+            tracking_uri=tracking_uri,
+            cache_dir=reports_dir / "cache",
+        )
+
+    if imp_cache.exists():
+        importances = load_feature_importances(imp_cache)
+    else:
+        imp_path = artifacts_dir / "feature_importances.json"
+        importances = load_feature_importances(imp_path) if imp_path.exists() else {}
+
+    return ref_df, pred_ref_df, importances
+
+
 def _parse_evidently_snapshot(
     snapshot_dict: dict[str, Any],
     numeric_cols: set[str],
@@ -374,53 +460,128 @@ def compute_drift_report(
     return summary, feature_rows, feature_snapshot
 
 
-def fetch_prior_window_hits(engine: Engine, limit: int) -> list[bool]:
-    """Read the last `limit` single-window flags in chronological order from drift_runs."""
+def _fetch_latest_champion_transition_at(engine: Engine) -> Optional[datetime]:
+    """Return timestamp of the latest `promoted` or `rolled_back` event, if any."""
+    try:
+        with engine.connect() as conn:
+            return conn.execute(
+                text(
+                    """
+                    SELECT MAX(created_at)
+                    FROM model_events
+                    WHERE event_type IN ('promoted', 'rolled_back')
+                    """
+                )
+            ).scalar_one_or_none()
+    except SQLAlchemyError:
+        return None
+
+
+def fetch_prior_window_hits(
+    engine: Engine,
+    limit: int,
+    since: Optional[datetime] = None,
+) -> list[bool]:
+    """Read the last `limit` single-window flags in chronological order since last transition."""
     if limit <= 0:
         return []
+    effective_since = since if since is not None else _fetch_latest_champion_transition_at(engine)
     with engine.connect() as conn:
-        rows = conn.execute(
-            text(
-                """
-                SELECT single_window_triggered
-                FROM drift_runs
-                ORDER BY window_end DESC
-                LIMIT :limit
-                """
-            ),
-            {"limit": limit},
-        ).scalars().all()
+        if effective_since is not None:
+            rows = conn.execute(
+                text(
+                    """
+                    SELECT single_window_triggered
+                    FROM drift_runs
+                    WHERE run_at > :since
+                    ORDER BY window_end DESC
+                    LIMIT :limit
+                    """
+                ),
+                {"limit": limit, "since": effective_since},
+            ).scalars().all()
+        else:
+            rows = conn.execute(
+                text(
+                    """
+                    SELECT single_window_triggered
+                    FROM drift_runs
+                    ORDER BY window_end DESC
+                    LIMIT :limit
+                    """
+                ),
+                {"limit": limit},
+            ).scalars().all()
     return [bool(flag) for flag in reversed(rows)]
 
 
-def fetch_episode_state(engine: Engine) -> tuple[bool, int, bool]:
-    """Read previous rule_triggered state and latest alert episode_id from Postgres."""
+def fetch_episode_state(
+    engine: Engine,
+    since: Optional[datetime] = None,
+) -> tuple[bool, int, bool]:
+    """Read previous alert state (reset after promotion/rollback) and max episode_id."""
+    effective_since = since if since is not None else _fetch_latest_champion_transition_at(engine)
     with engine.connect() as conn:
-        last_triggered = conn.execute(
-            text("SELECT rule_triggered FROM drift_runs ORDER BY window_end DESC LIMIT 1")
-        ).scalar_one_or_none()
+        if effective_since is not None:
+            row = conn.execute(
+                text(
+                    """
+                    SELECT (rule_triggered OR perf_degraded) AS active
+                    FROM drift_runs
+                    WHERE run_at > :since
+                    ORDER BY window_end DESC
+                    LIMIT 1
+                    """
+                ),
+                {"since": effective_since},
+            ).scalar_one_or_none()
+        else:
+            row = conn.execute(
+                text(
+                    """
+                    SELECT (rule_triggered OR perf_degraded) AS active
+                    FROM drift_runs
+                    ORDER BY window_end DESC
+                    LIMIT 1
+                    """
+                )
+            ).scalar_one_or_none()
         max_ep = conn.execute(text("SELECT COALESCE(MAX(episode_id), 0) FROM alerts")).scalar_one()
-    prev_trig = bool(last_triggered) if last_triggered is not None else False
-    return prev_trig, int(max_ep), prev_trig
+    prev_active = bool(row) if row is not None else False
+    return prev_active, int(max_ep), prev_active
 
 
 def compute_rolling_performance(
     engine: Engine,
     window: int = ROLLING_PERF_WINDOW,
     min_labels: int = ROLLING_PERF_MIN_LABELS,
+    alert_min_labels: int = ROLLING_PERF_ALERT_MIN_LABELS,
+    model_version: Optional[str] = None,
+    since: Optional[datetime] = None,
 ) -> dict[str, Any]:
     """Compute rolling AUC and F1 over the latest `window` labelled predictions."""
+    conditions: list[str] = []
+    params: dict[str, Any] = {"window": window}
+    if model_version is not None:
+        conditions.append("p.model_version = :model_version")
+        params["model_version"] = str(model_version)
+    if since is not None:
+        conditions.append("p.created_at >= :since")
+        params["since"] = since
+    where_sql = f"WHERE {' AND '.join(conditions)}" if conditions else ""
+
     sql = text(
-        """
+        f"""
         SELECT p.default_probability, l.true_label
         FROM predictions p
         INNER JOIN labels l ON l.request_id = p.request_id
+        {where_sql}
         ORDER BY p.created_at DESC
         LIMIT :window
         """
     )
     with engine.connect() as conn:
-        rows = conn.execute(sql, {"window": window}).mappings().all()
+        rows = conn.execute(sql, params).mappings().all()
 
     n_labels = len(rows)
     if n_labels < min_labels:
@@ -442,7 +603,9 @@ def compute_rolling_performance(
 
     auc_floor = BASELINE_AUC_MEAN - 2.0 * BASELINE_AUC_STD
     f1_floor = BASELINE_F1_MEAN - 2.0 * BASELINE_F1_STD
-    degraded = (auc_val is not None and auc_val < auc_floor) or (f1_val < f1_floor)
+    degraded = n_labels >= alert_min_labels and (
+        (auc_val is not None and auc_val < auc_floor) or (f1_val < f1_floor)
+    )
     return {
         "rolling_labelled_count": n_labels,
         "rolling_auc": auc_val,
@@ -514,29 +677,172 @@ def store_alert(
         )
 
 
+def _execute_retrain_and_gate(
+    engine: Engine,
+    tracking_uri: Optional[str],
+    train_path: Path,
+    alert_id: Optional[int],
+    api_url: str = API_URL,
+    auto_promote: bool = AUTO_PROMOTE_CHALLENGER,
+) -> dict[str, Any]:
+    """Run guarded retrain and, when registered & enabled, run the promotion gate."""
+    retrain_res = retrain_from_db(
+        engine=engine,
+        tracking_uri=tracking_uri,
+        train_path=train_path,
+        alert_id=alert_id,
+    )
+    if retrain_res.get("status") == "challenger_registered" and auto_promote:
+        promo_res = evaluate_and_promote(
+            engine=engine,
+            tracking_uri=tracking_uri,
+            api_url=api_url,
+            alert_id=alert_id,
+        )
+        retrain_res["promotion_result"] = promo_res
+    return retrain_res
+
+
 def _run_retrain_async(
     database_url: str,
     tracking_uri: Optional[str],
     train_path: Path,
-    alert_id: int,
+    alert_id: Optional[int],
+    api_url: str = API_URL,
+    auto_promote: bool = AUTO_PROMOTE_CHALLENGER,
 ) -> None:
-    """Execute retraining in a background thread so slow training never stalls monitor."""
+    """Execute retraining and promotion gate in a background thread."""
     if not _RETRAIN_LOCK.acquire(blocking=False):
-        logger.info("Skipping async retrain for alert #%d: retrain already in progress.", alert_id)
+        logger.info("Skipping async retrain for alert #%s: retrain already in progress.", alert_id)
         return
     engine = create_engine(database_url, pool_pre_ping=True)
     try:
-        retrain_from_db(
+        _execute_retrain_and_gate(
             engine=engine,
             tracking_uri=tracking_uri,
             train_path=train_path,
             alert_id=alert_id,
+            api_url=api_url,
+            auto_promote=auto_promote,
         )
     except Exception as exc:
-        logger.exception("Background retrain failed for alert #%d: %s", alert_id, exc)
+        logger.exception("Background retrain failed for alert #%s: %s", alert_id, exc)
     finally:
         engine.dispose()
         _RETRAIN_LOCK.release()
+
+
+def _has_pending_challenger(tracking_uri: Optional[str]) -> bool:
+    uri = tracking_uri or os.getenv("MLFLOW_TRACKING_URI", MLFLOW_TRACKING_URI)
+    try:
+        client = MlflowClient(tracking_uri=uri)
+        client.get_model_version_by_alias(REGISTERED_MODEL_NAME, CHALLENGER_ALIAS)
+        return True
+    except Exception:
+        return False
+
+
+def _episode_retrain_status(engine: Engine, episode_id: int) -> tuple[Optional[int], int, bool]:
+    """Return `(episode_alert_id, attempts_count, already_escalated)` for `episode_id`."""
+    with engine.connect() as conn:
+        alert_ids = conn.execute(
+            text("SELECT alert_id FROM alerts WHERE episode_id = :ep ORDER BY alert_id ASC"),
+            {"ep": episode_id},
+        ).scalars().all()
+        if not alert_ids:
+            return None, 0, False
+        attempts = int(
+            conn.execute(
+                text(
+                    """
+                    SELECT count(*)
+                    FROM model_events
+                    WHERE event_type = 'retrain_started'
+                      AND alert_id = ANY(:aids)
+                    """
+                ),
+                {"aids": list(alert_ids)},
+            ).scalar_one()
+        )
+        escalated = bool(
+            conn.execute(
+                text(
+                    """
+                    SELECT EXISTS (
+                        SELECT 1
+                        FROM model_events
+                        WHERE event_type = 'needs_human_review'
+                          AND alert_id = ANY(:aids)
+                    )
+                    """
+                ),
+                {"aids": list(alert_ids)},
+            ).scalar_one()
+        )
+        return int(alert_ids[0]), attempts, escalated
+
+
+def maybe_auto_rollback_promoted(
+    engine: Engine,
+    active_version: str,
+    tracking_uri: Optional[str] = None,
+    api_url: str = API_URL,
+    min_labels: int = AUTO_ROLLBACK_MIN_LABELS,
+) -> Optional[dict[str, Any]]:
+    """Roll back newly promoted champion if post-promotion rolling F1 drops > 2*sigma below holdout F1."""
+    with engine.connect() as conn:
+        row = conn.execute(
+            text(
+                """
+                SELECT event_type, champion_version, created_at, metrics
+                FROM model_events
+                WHERE event_type IN ('promoted', 'rolled_back')
+                ORDER BY event_id DESC
+                LIMIT 1
+                """
+            )
+        ).mappings().first()
+
+    if not row or row["event_type"] != "promoted":
+        return None
+    if str(row["champion_version"]) != str(active_version):
+        return None
+
+    metrics = row["metrics"] or {}
+    holdout_f1 = metrics.get("holdout_f1")
+    if holdout_f1 is None:
+        return None
+
+    post_perf = compute_rolling_performance(
+        engine=engine,
+        window=min_labels,
+        min_labels=min_labels,
+        model_version=str(active_version),
+        since=row["created_at"],
+    )
+    rolling_f1 = post_perf["rolling_f1"]
+    if rolling_f1 is None:
+        return None
+
+    f1_floor = float(holdout_f1) - 2.0 * BASELINE_F1_STD
+    if rolling_f1 < f1_floor:
+        reason = (
+            f"auto_rollback_post_promotion: v{active_version} rolling_f1={rolling_f1:.4f} "
+            f"< holdout_f1({float(holdout_f1):.4f})-2sigma={f1_floor:.4f}"
+        )
+        rb_res = rollback_champion(
+            engine=engine,
+            tracking_uri=tracking_uri,
+            api_url=api_url,
+            reason=reason,
+        )
+        send_telegram(
+            token=os.getenv("TELEGRAM_BOT_TOKEN"),
+            chat_id=os.getenv("TELEGRAM_CHAT_ID"),
+            text=f"Drift Watchdog Auto-Rollback\n{reason}\nRestored v{rb_res['to_version']}",
+        )
+        return rb_res
+    return None
 
 
 def store_drift_results(
@@ -676,6 +982,8 @@ def run_drift_check(
     tracking_uri: Optional[str] = None,
     trigger_retrain: bool = True,
     async_retrain: bool = False,
+    auto_promote: bool = AUTO_PROMOTE_CHALLENGER,
+    api_url: str = API_URL,
 ) -> dict[str, Any]:
     """Execute one idempotent drift evaluation over the next unprocessed window."""
     db_url = database_url or build_database_url()
@@ -691,13 +999,17 @@ def run_drift_check(
         if window is None:
             return {"status": "skipped", "reason": "insufficient_new_rows"}
 
-        current_df, window_start, window_end, model_version = window
-        reference_df = load_feature_reference(train_path=train_path)
-        pred_ref_df = load_validation_prediction_reference(
-            model_version=model_version,
+        current_df, window_start, window_end, window_model_version = window
+        active_version, active_run_id = resolve_champion_version(
+            window_model_version, tracking_uri=tracking_uri
+        )
+        reference_df, pred_ref_df, importances = load_version_monitoring_artifacts(
+            model_version=active_version,
+            run_id=active_run_id,
+            train_path=train_path,
             val_path=val_path,
             tracking_uri=tracking_uri,
-            cache_dir=reports_dir / "cache",
+            reports_dir=reports_dir,
         )
 
         summary, feature_rows, feature_snapshot = compute_drift_report(
@@ -714,8 +1026,6 @@ def run_drift_check(
             consecutive_windows=DRIFT_CONSECUTIVE_WINDOWS,
             min_weighted_drift=DRIFT_MIN_WEIGHTED,
         )
-        imp_path = ARTIFACTS_DIR / "feature_importances.json"
-        importances = load_feature_importances(imp_path) if imp_path.exists() else {}
         scores_map = {
             r["feature_name"]: float(r["drift_score"])
             for r in feature_rows
@@ -727,20 +1037,38 @@ def run_drift_check(
             rule_params,
             prediction_score=summary["prediction_drift_score"],
         )
-        prior_hits = fetch_prior_window_hits(engine, limit=max(rule_params.consecutive_windows - 1, 0))
-        prev_triggered, current_episode_id, open_episode = fetch_episode_state(engine)
+        last_transition_at = _fetch_latest_champion_transition_at(engine)
+        prior_hits = fetch_prior_window_hits(
+            engine,
+            limit=max(rule_params.consecutive_windows - 1, 0),
+            since=last_transition_at,
+        )
+        prev_triggered, current_episode_id, open_episode = fetch_episode_state(
+            engine, since=last_transition_at
+        )
         consecutive_count, rule_triggered = check_consecutive(
             prior_hits + [eval_res.window_passed_single],
             rule_params.consecutive_windows,
         )
-        rolling_perf = compute_rolling_performance(engine)
+        rolling_perf = compute_rolling_performance(
+            engine,
+            model_version=active_version if last_transition_at is not None else None,
+            since=last_transition_at,
+        )
+        alert_condition = bool(rule_triggered or rolling_perf["perf_degraded"])
+        effective_rule_name = rule_params.name
+        if rolling_perf["perf_degraded"] and not rule_triggered:
+            effective_rule_name = "rolling_performance_guard"
+        elif rolling_perf["perf_degraded"] and rule_triggered:
+            effective_rule_name = f"{rule_params.name}+perf_degraded"
+
         summary.update(
             {
                 "weighted_drift": eval_res.weighted_drift,
                 "single_window_triggered": eval_res.window_passed_single,
                 "consecutive_count": consecutive_count,
                 "rule_triggered": rule_triggered,
-                "rule_name": rule_params.name,
+                "rule_name": effective_rule_name,
                 **rolling_perf,
             }
         )
@@ -758,15 +1086,22 @@ def run_drift_check(
             window_start=window_start,
             window_end=window_end,
             row_count=len(current_df),
-            model_version=model_version,
+            model_version=active_version,
             summary=summary,
             feature_rows=feature_rows,
             report_path=str(report_file),
         )
 
-        fire_alert, episode_id, _ = next_episode_state(
+        auto_rollback_result = maybe_auto_rollback_promoted(
+            engine=engine,
+            active_version=active_version,
+            tracking_uri=tracking_uri,
+            api_url=api_url,
+        )
+
+        fire_alert, episode_id, next_open_episode = next_episode_state(
             previous_triggered=prev_triggered,
-            now_triggered=rule_triggered,
+            now_triggered=alert_condition,
             current_episode_id=current_episode_id,
             open_episode=open_episode,
         )
@@ -775,14 +1110,16 @@ def run_drift_check(
         alert_error: Optional[str] = None
         retrain_result: Optional[dict[str, Any]] = None
 
-        if fire_alert:
+        if auto_rollback_result is not None:
+            retrain_result = {"status": "auto_rolled_back", "rollback": auto_rollback_result}
+        elif fire_alert:
             top_feats = sorted(
                 [r for r in feature_rows if r["drifted"] and r["feature_type"] != "prediction"],
                 key=lambda r: float(r["drift_score"]),
                 reverse=True,
             )[:5]
             msg = format_message(
-                rule_name=rule_params.name,
+                rule_name=effective_rule_name,
                 weighted_drift=eval_res.weighted_drift,
                 top_features=top_feats,
                 window_start=window_start,
@@ -802,7 +1139,7 @@ def run_drift_check(
                 engine=engine,
                 run_id=run_id,
                 episode_id=episode_id,
-                rule_name=rule_params.name,
+                rule_name=effective_rule_name,
                 weighted_drift=eval_res.weighted_drift,
                 top_features=top_feats,
                 window_start=window_start,
@@ -815,24 +1152,67 @@ def run_drift_check(
                 if async_retrain:
                     Thread(
                         target=_run_retrain_async,
-                        args=(db_url, tracking_uri, train_path, alert_id),
+                        args=(db_url, tracking_uri, train_path, alert_id, api_url, auto_promote),
                         daemon=True,
                     ).start()
                     retrain_result = {"status": "retrain_dispatched_async", "alert_id": alert_id}
                 else:
-                    retrain_result = retrain_from_db(
+                    retrain_result = _execute_retrain_and_gate(
                         engine=engine,
                         tracking_uri=tracking_uri,
                         train_path=train_path,
                         alert_id=alert_id,
+                        api_url=api_url,
+                        auto_promote=auto_promote,
                     )
+        elif trigger_retrain and next_open_episode and episode_id > 0:
+            ep_alert_id, attempts, escalated = _episode_retrain_status(engine, episode_id)
+            req_since = count_requests_since_last_retrain(engine)
+            cooldown_ready = req_since is None or req_since >= RETRAIN_COOLDOWN_REQUESTS
+            if cooldown_ready and not _has_pending_challenger(tracking_uri):
+                if attempts < MAX_EPISODE_RETRAIN_ATTEMPTS:
+                    if async_retrain:
+                        Thread(
+                            target=_run_retrain_async,
+                            args=(db_url, tracking_uri, train_path, ep_alert_id, api_url, auto_promote),
+                            daemon=True,
+                        ).start()
+                        retrain_result = {"status": "episode_retry_dispatched_async", "alert_id": ep_alert_id}
+                    else:
+                        retrain_result = _execute_retrain_and_gate(
+                            engine=engine,
+                            tracking_uri=tracking_uri,
+                            train_path=train_path,
+                            alert_id=ep_alert_id,
+                            api_url=api_url,
+                            auto_promote=auto_promote,
+                        )
+                elif not escalated:
+                    esc_msg = (
+                        f"Drift Watchdog [Episode #{episode_id}] NEEDS HUMAN REVIEW\n"
+                        f"Rule: {effective_rule_name}\n"
+                        f"Completed {attempts} retrain attempts without promoting a recovery model."
+                    )
+                    send_telegram(
+                        token=os.getenv("TELEGRAM_BOT_TOKEN"),
+                        chat_id=os.getenv("TELEGRAM_CHAT_ID"),
+                        text=esc_msg,
+                    )
+                    log_model_event(
+                        engine=engine,
+                        event_type="needs_human_review",
+                        reason=f"max_episode_retrain_attempts_reached ({attempts})",
+                        champion_version=active_version,
+                        alert_id=ep_alert_id,
+                    )
+                    retrain_result = {"status": "needs_human_review", "episode_id": episode_id}
 
         drifted_names = [r["feature_name"] for r in feature_rows if r["drifted"]]
         result = {
             "status": "completed",
             "run_id": run_id,
             "row_count": len(current_df),
-            "model_version": model_version,
+            "model_version": active_version,
             "window_start": window_start.isoformat(),
             "window_end": window_end.isoformat(),
             "drifted_features_count": summary["drifted_features_count"],

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import sys
 import tempfile
 from pathlib import Path
@@ -31,7 +32,9 @@ from db.logger import DB_COLUMN_TO_FEATURE, FEATURE_TO_DB_COLUMN
 from training.config import (
     CHALLENGER_ALIAS,
     CHAMPION_ALIAS,
+    DRIFT_WINDOW_SIZE,
     FEATURE_COLUMNS,
+    ID_COLUMN,
     MLFLOW_TRACKING_URI,
     NUMERIC_FEATURES,
     PREDICTION_THRESHOLD,
@@ -43,12 +46,19 @@ from training.config import (
     RETRAIN_MIN_LABELLED,
     RETRAIN_OLD_SAMPLE,
     RETRAIN_RECENT_ROWS,
+    RETRAIN_RECENT_WEIGHT,
     TARGET_COLUMN,
     TRAIN_SPLIT_PATH,
 )
-from training.train_baseline import build_preprocessor, compute_metrics
+from training.train_baseline import build_preprocessor, compute_metrics, extract_raw_feature_importances
 
 logger = logging.getLogger("drift_watchdog.retrain")
+_LOAN_ID_PATTERN = re.compile(r"loan-(\d+)-idx-(\d+)")
+
+
+def _extract_loan_id(request_id: str) -> Optional[int]:
+    match = _LOAN_ID_PATTERN.search(request_id)
+    return int(match.group(1)) if match else None
 
 
 def check_guards(
@@ -71,14 +81,30 @@ def check_guards(
     return True, "ok"
 
 
+def _resolve_loan_group(row: pd.Series, fallback_idx: int) -> str:
+    """Return canonical LoanID group key so repeated replays never span train and holdout."""
+    if ID_COLUMN in row.index and pd.notna(row[ID_COLUMN]):
+        return f"loan:{int(row[ID_COLUMN])}"
+    if "loan_id" in row.index and pd.notna(row["loan_id"]):
+        return f"loan:{int(row['loan_id'])}"
+    if "request_id" in row.index and pd.notna(row["request_id"]):
+        req_id = str(row["request_id"])
+        loan_id = _extract_loan_id(req_id)
+        if loan_id is not None:
+            return f"loan:{loan_id}"
+        return f"row:{req_id}"
+    return f"pos:{fallback_idx}"
+
+
 def build_training_set(
     recent_df: pd.DataFrame,
     old_train_df: pd.DataFrame,
     holdout_frac: float = RETRAIN_HOLDOUT_FRAC,
     old_sample_size: int = RETRAIN_OLD_SAMPLE,
+    recent_weight: float = RETRAIN_RECENT_WEIGHT,
     random_state: int = RANDOM_STATE,
 ) -> tuple[pd.DataFrame, pd.DataFrame, list[str]]:
-    """Time-split newest `holdout_frac` of `recent_df` and mix older rows into train."""
+    """Group-aware time split by LoanID: newest `holdout_frac` groups to holdout; zero overlap in train."""
     if not (0.0 < holdout_frac < 1.0):
         raise ValueError("holdout_frac must be between 0 and 1")
     if len(recent_df) < 2:
@@ -91,10 +117,42 @@ def build_training_set(
     else:
         ordered = ordered.reset_index(drop=True)
 
-    holdout_n = max(1, int(round(len(ordered) * holdout_frac)))
-    split_idx = len(ordered) - holdout_n
-    recent_train = ordered.iloc[:split_idx].copy()
-    holdout_df = ordered.iloc[split_idx:].copy().reset_index(drop=True)
+    ordered["_group_key"] = [
+        _resolve_loan_group(ordered.iloc[i], i) for i in range(len(ordered))
+    ]
+    ordered["_pos"] = np.arange(len(ordered))
+
+    # Order unique LoanID groups by their latest arrival time ascending
+    if "created_at" in ordered.columns:
+        group_order = (
+            ordered.groupby("_group_key", sort=False)
+            .agg(last_ts=("created_at", "max"), last_pos=("_pos", "max"))
+            .sort_values(["last_ts", "last_pos"], ascending=True)
+        )
+    else:
+        group_order = (
+            ordered.groupby("_group_key", sort=False)
+            .agg(last_pos=("_pos", "max"))
+            .sort_values("last_pos", ascending=True)
+        )
+
+    n_groups = len(group_order)
+    if n_groups < 2:
+        raise ValueError("recent_df must contain at least 2 distinct LoanID groups for holdout split")
+
+    holdout_group_n = max(1, min(n_groups - 1, int(round(n_groups * holdout_frac))))
+    holdout_groups = set(group_order.index[-holdout_group_n:])
+
+    recent_train = ordered.loc[~ordered["_group_key"].isin(holdout_groups)].copy()
+    # Keep the newest observation per holdout LoanID so holdout loans have unit weight in evaluation
+    holdout_df = (
+        ordered.loc[ordered["_group_key"].isin(holdout_groups)]
+        .drop_duplicates(subset=["_group_key"], keep="last")
+        .sort_values("_pos", ascending=True)
+        .drop(columns=["_group_key", "_pos"])
+        .reset_index(drop=True)
+    )
+    recent_train = recent_train.drop(columns=["_group_key", "_pos"]).reset_index(drop=True)
 
     holdout_ids = (
         holdout_df["request_id"].astype(str).tolist()
@@ -110,10 +168,12 @@ def build_training_set(
     )
 
     keep_cols = FEATURE_COLUMNS + [TARGET_COLUMN]
-    combined = pd.concat(
-        [recent_train[keep_cols], old_sample[keep_cols]],
-        ignore_index=True,
-    )
+    recent_part = recent_train[keep_cols].copy()
+    recent_part["_sample_weight"] = float(recent_weight)
+    old_part = old_sample[keep_cols].copy()
+    old_part["_sample_weight"] = 1.0
+
+    combined = pd.concat([recent_part, old_part], ignore_index=True)
     combined = combined.sample(frac=1.0, random_state=random_state).reset_index(drop=True)
     combined[NUMERIC_FEATURES] = combined[NUMERIC_FEATURES].astype("float64")
     holdout_df[NUMERIC_FEATURES] = holdout_df[NUMERIC_FEATURES].astype("float64")
@@ -203,6 +263,7 @@ def train_challenger(
     experiment_name: str = RETRAIN_EXPERIMENT_NAME,
     holdout_frac: float = RETRAIN_HOLDOUT_FRAC,
     old_sample_size: int = RETRAIN_OLD_SAMPLE,
+    recent_weight: float = RETRAIN_RECENT_WEIGHT,
     random_state: int = RANDOM_STATE,
 ) -> dict[str, Any]:
     """Train a challenger using champion hyperparameters, register, and alias @challenger."""
@@ -221,11 +282,17 @@ def train_challenger(
         old_train_df=old_train_df,
         holdout_frac=holdout_frac,
         old_sample_size=old_sample_size,
+        recent_weight=recent_weight,
         random_state=random_state,
     )
 
     X_train = train_combined[FEATURE_COLUMNS]
     y_train = train_combined[TARGET_COLUMN]
+    sample_weights = (
+        train_combined["_sample_weight"].to_numpy(dtype=np.float64)
+        if "_sample_weight" in train_combined.columns
+        else None
+    )
     X_holdout = holdout_df[FEATURE_COLUMNS]
     y_holdout = holdout_df[TARGET_COLUMN]
 
@@ -242,7 +309,10 @@ def train_challenger(
     )
 
     with mlflow.start_run(run_name=f"challenger_{family}") as run:
-        pipeline.fit(X_train, y_train)
+        if sample_weights is not None:
+            pipeline.fit(X_train, y_train, classifier__sample_weight=sample_weights)
+        else:
+            pipeline.fit(X_train, y_train)
 
         challenger_probs = pipeline.predict_proba(X_holdout)[:, 1]
         champion_probs = champion_model.predict_proba(X_holdout)[:, 1]
@@ -250,6 +320,17 @@ def train_challenger(
         challenger_metrics = compute_metrics(y_holdout, challenger_probs, prefix="holdout")
         champion_metrics = compute_metrics(y_holdout, champion_probs, prefix="champion_holdout")
         all_metrics = {**challenger_metrics, **champion_metrics}
+        importances = extract_raw_feature_importances(pipeline)
+
+        # Build the post-promotion monitoring reference from the newest shifted window (features only).
+        ordered_recent = recent_df.copy()
+        if "created_at" in ordered_recent.columns:
+            ordered_recent = ordered_recent.sort_values("created_at", ascending=True)
+        ref_features = ordered_recent[FEATURE_COLUMNS].tail(DRIFT_WINDOW_SIZE).copy()
+        if ref_features.empty:
+            ref_features = X_train.head(min(len(X_train), DRIFT_WINDOW_SIZE)).copy()
+        ref_features[NUMERIC_FEATURES] = ref_features[NUMERIC_FEATURES].astype("float64")
+        ref_pred_probs = pipeline.predict_proba(ref_features)[:, 1].astype("float64")
 
         mlflow.log_params(
             {
@@ -259,6 +340,7 @@ def train_challenger(
                 "recent_rows_total": len(recent_df),
                 "holdout_rows": len(holdout_df),
                 "train_combined_rows": len(train_combined),
+                "recent_weight": recent_weight,
                 "decision_threshold": PREDICTION_THRESHOLD,
                 **est_params,
             }
@@ -273,9 +355,22 @@ def train_challenger(
         )
 
         with tempfile.TemporaryDirectory() as tmp_dir:
-            holdout_file = Path(tmp_dir) / "holdout_request_ids.json"
+            tmp = Path(tmp_dir)
+            holdout_file = tmp / "holdout_request_ids.json"
             holdout_file.write_text(json.dumps(holdout_ids, indent=2), encoding="utf-8")
             mlflow.log_artifact(str(holdout_file), artifact_path="holdout")
+
+            imp_file = tmp / "feature_importances.json"
+            imp_file.write_text(json.dumps(importances, indent=2), encoding="utf-8")
+            mlflow.log_artifact(str(imp_file), artifact_path="feature_importances")
+
+            feat_ref_file = tmp / "feature_reference.csv"
+            ref_features.to_csv(feat_ref_file, index=False)
+            mlflow.log_artifact(str(feat_ref_file), artifact_path="reference_data")
+
+            pred_ref_file = tmp / "prediction_reference.csv"
+            pd.DataFrame({"default_probability": ref_pred_probs}).to_csv(pred_ref_file, index=False)
+            mlflow.log_artifact(str(pred_ref_file), artifact_path="reference_data")
 
         input_example = X_train.head(5)
         signature = infer_signature(input_example, pipeline.predict_proba(input_example))
@@ -285,6 +380,7 @@ def train_challenger(
             signature=signature,
             input_example=input_example,
             serialization_format="cloudpickle",
+            pip_requirements=["scikit-learn", "xgboost", "pandas", "numpy"],
             registered_model_name=model_name,
         )
 
@@ -418,6 +514,7 @@ def retrain_from_db(
     old_sample_size: int = RETRAIN_OLD_SAMPLE,
     holdout_frac: float = RETRAIN_HOLDOUT_FRAC,
     cooldown_requests: int = RETRAIN_COOLDOWN_REQUESTS,
+    recent_weight: float = RETRAIN_RECENT_WEIGHT,
 ) -> dict[str, Any]:
     """Run guarded automated retraining from Postgres labels + train.csv."""
     uri = tracking_uri or os.getenv("MLFLOW_TRACKING_URI", MLFLOW_TRACKING_URI)
@@ -464,6 +561,7 @@ def retrain_from_db(
         tracking_uri=uri,
         holdout_frac=holdout_frac,
         old_sample_size=old_sample_size,
+        recent_weight=recent_weight,
     )
     log_model_event(
         engine=engine,

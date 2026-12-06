@@ -3,12 +3,23 @@
 from __future__ import annotations
 
 import logging
+import re
 from datetime import datetime
 from typing import Any, Optional
 
 import requests
 
 logger = logging.getLogger("drift_watchdog.alerts")
+_BOT_TOKEN_RE = re.compile(r"bot\d+:[A-Za-z0-9_-]+")
+
+
+def sanitize_token(text: str, token: Optional[str] = None) -> str:
+    """Scrub Telegram bot tokens from error strings and logs."""
+    cleaned = str(text)
+    if token:
+        cleaned = cleaned.replace(token, "***REDACTED***")
+    cleaned = _BOT_TOKEN_RE.sub("bot***REDACTED***", cleaned)
+    return cleaned
 
 
 def should_alert(
@@ -95,17 +106,17 @@ def send_telegram(
             timeout=timeout,
         )
         if resp.status_code != 200:
-            err = f"HTTP {resp.status_code}: {resp.text[:200]}"
+            err = sanitize_token(f"HTTP {resp.status_code}: {resp.text[:200]}", token)
             logger.warning("Telegram alert delivery failed: %s", err)
             return False, err
         body = resp.json()
         if not body.get("ok", False):
-            err = f"Telegram API error: {body}"
+            err = sanitize_token(f"Telegram API error: {body}", token)
             logger.warning("Telegram alert delivery failed: %s", err)
             return False, err
         return True, None
     except Exception as exc:
-        err = str(exc)
+        err = sanitize_token(str(exc), token)
         logger.warning("Telegram alert delivery exception: %s", err)
         return False, err
 

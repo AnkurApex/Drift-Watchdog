@@ -4,6 +4,12 @@ import os
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+try:
+    from dotenv import load_dotenv
+
+    load_dotenv(PROJECT_ROOT / ".env", override=False)
+except ImportError:
+    pass
 RAW_DATASET_PATH = PROJECT_ROOT / "Loan_Default.csv"
 SPLITS_DIR = PROJECT_ROOT / "data" / "splits"
 ARTIFACTS_DIR = PROJECT_ROOT / "artifacts"
@@ -119,13 +125,28 @@ DRIFT_MIN_WEIGHTED = float(os.getenv("DRIFT_MIN_WEIGHTED", "0.015"))
 RETRAIN_MIN_LABELLED = int(os.getenv("RETRAIN_MIN_LABELLED", "1000"))
 RETRAIN_RECENT_ROWS = int(os.getenv("RETRAIN_RECENT_ROWS", "3000"))
 RETRAIN_OLD_SAMPLE = int(os.getenv("RETRAIN_OLD_SAMPLE", "20000"))
+RETRAIN_RECENT_WEIGHT = float(os.getenv("RETRAIN_RECENT_WEIGHT", "3.0"))
 RETRAIN_HOLDOUT_FRAC = float(os.getenv("RETRAIN_HOLDOUT_FRAC", "0.3"))
 RETRAIN_COOLDOWN_REQUESTS = int(os.getenv("RETRAIN_COOLDOWN_REQUESTS", "5000"))
 RETRAIN_EXPERIMENT_NAME = "drift-watchdog-retrain"
+MAX_EPISODE_RETRAIN_ATTEMPTS = int(os.getenv("MAX_EPISODE_RETRAIN_ATTEMPTS", "2"))
 
 ROLLING_PERF_WINDOW = int(os.getenv("ROLLING_PERF_WINDOW", "2000"))
 ROLLING_PERF_MIN_LABELS = int(os.getenv("ROLLING_PERF_MIN_LABELS", "500"))
+ROLLING_PERF_ALERT_MIN_LABELS = int(os.getenv("ROLLING_PERF_ALERT_MIN_LABELS", "2000"))
 BASELINE_AUC_MEAN = 0.8015
 BASELINE_AUC_STD = 0.0196
 BASELINE_F1_MEAN = 0.4857
 BASELINE_F1_STD = 0.0287
+
+# Phase 7 promotion gate, rollback, and API reload configuration
+API_URL = os.getenv("API_URL", "http://127.0.0.1:8000")
+PROMOTE_MIN_F1_MARGIN = float(os.getenv("PROMOTE_MIN_F1_MARGIN", "0.02"))
+PROMOTE_MAX_AUC_DROP = float(os.getenv("PROMOTE_MAX_AUC_DROP", "0.01"))
+PROMOTE_MAX_LATENCY_INCREASE = float(os.getenv("PROMOTE_MAX_LATENCY_INCREASE", "0.25"))
+PROMOTE_MIN_LATENCY_DIFF_MS = float(os.getenv("PROMOTE_MIN_LATENCY_DIFF_MS", "5.0"))
+PROMOTE_MIN_HOLDOUT_ROWS = int(os.getenv("PROMOTE_MIN_HOLDOUT_ROWS", "500"))
+PROMOTE_MIN_HOLDOUT_POSITIVES = int(os.getenv("PROMOTE_MIN_HOLDOUT_POSITIVES", "80"))
+PROMOTE_BOOTSTRAP_RESAMPLES = int(os.getenv("PROMOTE_BOOTSTRAP_RESAMPLES", "1000"))
+AUTO_PROMOTE_CHALLENGER = os.getenv("AUTO_PROMOTE_CHALLENGER", "true").lower() in {"1", "true", "yes"}
+AUTO_ROLLBACK_MIN_LABELS = int(os.getenv("AUTO_ROLLBACK_MIN_LABELS", "2000"))
