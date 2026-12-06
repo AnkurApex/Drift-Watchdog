@@ -88,6 +88,10 @@ class PredictionLogger(Protocol):
         """Persist a prediction record; never raises on storage failure."""
         ...
 
+    def log_predictions_batch(self, records: list[PredictionRecord]) -> bool:
+        """Persist multiple prediction records; never raises on storage failure."""
+        ...
+
     def stats(self) -> dict[str, Any]:
         """Return logging counters and mode."""
         ...
@@ -151,30 +155,36 @@ class PostgresPredictionLogger:
 
     def log_prediction(self, record: PredictionRecord) -> bool:
         """Insert a prediction row with ON CONFLICT DO NOTHING; swallow errors safely."""
-        if self.mode == "off":
+        return self.log_predictions_batch([record])
+
+    def log_predictions_batch(self, records: list[PredictionRecord]) -> bool:
+        """Insert a batch of prediction rows with ON CONFLICT DO NOTHING; swallow errors safely."""
+        if not records or self.mode == "off":
             return True
 
+        n_records = len(records)
         with self._lock:
-            self._total_attempts += 1
+            self._total_attempts += n_records
 
         if self._engine is None:
             with self._lock:
-                self._failed += 1
+                self._failed += n_records
                 self._last_error = "DATABASE_URL is not configured"
-            logger.warning("Skipping prediction log for %s: DATABASE_URL is not configured", record.request_id)
+            logger.warning("Skipping %d prediction log(s): DATABASE_URL is not configured", n_records)
             return False
 
         try:
+            params = [rec.to_db_params() for rec in records]
             with self._engine.begin() as conn:
-                conn.execute(INSERT_PREDICTION_SQL, record.to_db_params())
+                conn.execute(INSERT_PREDICTION_SQL, params)
             with self._lock:
-                self._succeeded += 1
+                self._succeeded += n_records
             return True
         except Exception as exc:
             with self._lock:
-                self._failed += 1
+                self._failed += n_records
                 self._last_error = str(exc)
-            logger.warning("Failed to log prediction %s to PostgreSQL: %s", record.request_id, exc)
+            logger.warning("Failed to log %d prediction(s) to PostgreSQL: %s", n_records, exc)
             return False
 
     def stats(self) -> dict[str, Any]:

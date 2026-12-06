@@ -95,16 +95,27 @@ class ModelRegistryLoader:
 
     def predict_one(self, features: dict[str, Any]) -> tuple[float, int, LoadedModelState]:
         """Score a single application dictionary and return (probability, label, state)."""
+        probs, labels, current = self.predict_batch([features])
+        return probs[0], labels[0], current
+
+    def predict_batch(
+        self,
+        features_list: list[dict[str, Any]],
+    ) -> tuple[list[float], list[int], LoadedModelState]:
+        """Score a batch of application dictionaries and return (probabilities, labels, state)."""
         with self._state_lock:
             current = self._state
             last_error = self._last_error
         if current is None:
             raise RuntimeError(last_error or "Model is not loaded.")
+        if not features_list:
+            return [], [], current
 
-        row = {col: features.get(col) for col in FEATURE_COLUMNS}
-        frame = pd.DataFrame([row], columns=FEATURE_COLUMNS)
+        rows = [{col: feats.get(col) for col in FEATURE_COLUMNS} for feats in features_list]
+        frame = pd.DataFrame(rows, columns=FEATURE_COLUMNS)
         frame[NUMERIC_FEATURES] = frame[NUMERIC_FEATURES].astype("float64")
 
-        prob = float(current.model.predict_proba(frame)[0, 1])
-        label = 1 if prob >= self.threshold else 0
-        return prob, label, current
+        raw_probs = current.model.predict_proba(frame)[:, 1]
+        probs = [float(p) for p in raw_probs]
+        labels = [1 if p >= self.threshold else 0 for p in probs]
+        return probs, labels, current

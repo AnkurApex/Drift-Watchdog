@@ -150,3 +150,12 @@ PROMOTE_MIN_HOLDOUT_POSITIVES = int(os.getenv("PROMOTE_MIN_HOLDOUT_POSITIVES", "
 PROMOTE_BOOTSTRAP_RESAMPLES = int(os.getenv("PROMOTE_BOOTSTRAP_RESAMPLES", "5000"))
 AUTO_PROMOTE_CHALLENGER = os.getenv("AUTO_PROMOTE_CHALLENGER", "true").lower() in {"1", "true", "yes"}
 AUTO_ROLLBACK_MIN_LABELS = int(os.getenv("AUTO_ROLLBACK_MIN_LABELS", "2000"))
+
+# Phase 9 interactive drift simulation & public demo safety configuration
+BASELINE_MODEL_VERSION = os.getenv("BASELINE_MODEL_VERSION", "3")
+DEMO_MODE = os.getenv("DEMO_MODE", "false").lower() in {"1", "true", "yes"}
+SIMULATOR_URL = os.getenv("SIMULATOR_URL", "http://127.0.0.1:8001")
+SIMULATE_COOLDOWN_SECONDS = int(os.getenv("SIMULATE_COOLDOWN_SECONDS", "10"))
+SIMULATE_ADVISORY_LOCK_KEY = 90210
+CONCEPT_DRIFT_LTV_CUTOFF = float(os.getenv("CONCEPT_DRIFT_LTV_CUTOFF", "75.0"))
+CONCEPT_DRIFT_FLIP_PROB = float(os.getenv("CONCEPT_DRIFT_FLIP_PROB", "0.80"))

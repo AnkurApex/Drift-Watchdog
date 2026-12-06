@@ -71,6 +71,7 @@ from training.config import (
     ROLLING_PERF_ALERT_MIN_LABELS,
     ROLLING_PERF_MIN_LABELS,
     ROLLING_PERF_WINDOW,
+    SIMULATE_ADVISORY_LOCK_KEY,
     TRAIN_SPLIT_PATH,
     VAL_SPLIT_PATH,
 )
@@ -84,6 +85,7 @@ logging.basicConfig(
 )
 logger = logging.getLogger("drift_watchdog.monitor")
 _RETRAIN_LOCK = Lock()
+_MONITOR_ARTIFACTS_CACHE: dict[tuple[Any, ...], tuple[pd.DataFrame, pd.DataFrame, dict[str, float]]] = {}
 
 _DRIFT_DDL_STATEMENTS = [
     """
@@ -713,14 +715,18 @@ def _execute_retrain_and_gate(
     alert_id: Optional[int],
     api_url: str = API_URL,
     auto_promote: bool = AUTO_PROMOTE_CHALLENGER,
+    cooldown_requests: Optional[int] = None,
 ) -> dict[str, Any]:
     """Run guarded retrain and, when registered & enabled, run the promotion gate."""
-    retrain_res = retrain_from_db(
-        engine=engine,
-        tracking_uri=tracking_uri,
-        train_path=train_path,
-        alert_id=alert_id,
-    )
+    retrain_kwargs: dict[str, Any] = {
+        "engine": engine,
+        "tracking_uri": tracking_uri,
+        "train_path": train_path,
+        "alert_id": alert_id,
+    }
+    if cooldown_requests is not None:
+        retrain_kwargs["cooldown_requests"] = int(cooldown_requests)
+    retrain_res = retrain_from_db(**retrain_kwargs)
     if retrain_res.get("status") == "challenger_registered" and auto_promote:
         promo_res = evaluate_and_promote(
             engine=engine,
@@ -757,6 +763,15 @@ def _run_retrain_async(
     except Exception as exc:
         logger.exception("Background retrain failed for alert #%s: %s", alert_id, exc)
     finally:
+        if lock_conn is not None:
+            try:
+                lock_conn.execute(
+                    text("SELECT pg_advisory_unlock(:key)"),
+                    {"key": SIMULATE_ADVISORY_LOCK_KEY},
+                )
+            except Exception:
+                pass
+            lock_conn.close()
         engine.dispose()
         _RETRAIN_LOCK.release()
 
@@ -1013,6 +1028,9 @@ def run_drift_check(
     async_retrain: bool = False,
     auto_promote: bool = AUTO_PROMOTE_CHALLENGER,
     api_url: str = API_URL,
+    disable_telegram: Optional[bool] = None,
+    acquire_advisory_lock: bool = True,
+    reference_sample_size: Optional[int] = None,
 ) -> dict[str, Any]:
     """Execute one idempotent drift evaluation over the next unprocessed window."""
     db_url = database_url or build_database_url()
@@ -1021,8 +1039,27 @@ def run_drift_check(
     if db_url.startswith("postgresql://"):
         db_url = db_url.replace("postgresql://", "postgresql+psycopg2://", 1)
 
+    telegram_disabled = (
+        disable_telegram
+        if disable_telegram is not None
+        else os.getenv("DEMO_MODE", "false").lower() in {"1", "true", "yes"}
+    )
+
     engine = create_engine(db_url, pool_pre_ping=True)
+    lock_conn = None
     try:
+        if acquire_advisory_lock and engine.dialect.name == "postgresql":
+            lock_conn = engine.connect()
+            got_lock = bool(
+                lock_conn.execute(
+                    text("SELECT pg_try_advisory_lock(:key)"),
+                    {"key": SIMULATE_ADVISORY_LOCK_KEY},
+                ).scalar_one()
+            )
+            if not got_lock:
+                logger.info("Skipping drift check: advisory lock %s held by active simulation.", SIMULATE_ADVISORY_LOCK_KEY)
+                return {"status": "skipped", "reason": "simulation_lock_active"}
+
         ensure_drift_tables(engine)
         window = fetch_unprocessed_window(engine, window_size=window_size, min_rows=min_rows)
         if window is None:
@@ -1032,14 +1069,32 @@ def run_drift_check(
         active_version, active_run_id = resolve_champion_version(
             window_model_version, tracking_uri=tracking_uri
         )
-        reference_df, pred_ref_df, importances = load_version_monitoring_artifacts(
-            model_version=active_version,
-            run_id=active_run_id,
-            train_path=train_path,
-            val_path=val_path,
-            tracking_uri=tracking_uri,
-            reports_dir=reports_dir,
+        cache_key = (
+            str(active_version),
+            str(active_run_id),
+            str(train_path),
+            str(val_path),
+            str(reports_dir),
+            reference_sample_size,
         )
+        cached_artifacts = _MONITOR_ARTIFACTS_CACHE.get(cache_key)
+        if cached_artifacts is not None:
+            reference_df, pred_ref_df, importances = cached_artifacts
+        else:
+            reference_df, pred_ref_df, importances = load_version_monitoring_artifacts(
+                model_version=active_version,
+                run_id=active_run_id,
+                train_path=train_path,
+                val_path=val_path,
+                tracking_uri=tracking_uri,
+                reports_dir=reports_dir,
+            )
+            if reference_sample_size is not None and reference_sample_size > 0:
+                if len(reference_df) > reference_sample_size:
+                    reference_df = reference_df.sample(n=reference_sample_size, random_state=42)
+                if pred_ref_df is not None and len(pred_ref_df) > reference_sample_size:
+                    pred_ref_df = pred_ref_df.sample(n=reference_sample_size, random_state=42)
+            _MONITOR_ARTIFACTS_CACHE[cache_key] = (reference_df, pred_ref_df, importances)
 
         summary, feature_rows, feature_snapshot = compute_drift_report(
             current_df=current_df,
@@ -1162,11 +1217,14 @@ def run_drift_check(
                 rolling_f1=rolling_perf["rolling_f1"],
                 perf_degraded=rolling_perf["perf_degraded"],
             )
-            alert_sent, alert_error = send_telegram(
-                token=os.getenv("TELEGRAM_BOT_TOKEN"),
-                chat_id=os.getenv("TELEGRAM_CHAT_ID"),
-                text=msg,
-            )
+            if telegram_disabled:
+                alert_sent, alert_error = False, "telegram_disabled_demo_mode"
+            else:
+                alert_sent, alert_error = send_telegram(
+                    token=os.getenv("TELEGRAM_BOT_TOKEN"),
+                    chat_id=os.getenv("TELEGRAM_CHAT_ID"),
+                    text=msg,
+                )
             alert_id = store_alert(
                 engine=engine,
                 run_id=run_id,
@@ -1225,11 +1283,12 @@ def run_drift_check(
                         f"Rule: {effective_rule_name}\n"
                         f"Completed {attempts} retrain attempts without promoting a recovery model."
                     )
-                    send_telegram(
-                        token=os.getenv("TELEGRAM_BOT_TOKEN"),
-                        chat_id=os.getenv("TELEGRAM_CHAT_ID"),
-                        text=esc_msg,
-                    )
+                    if not telegram_disabled:
+                        send_telegram(
+                            token=os.getenv("TELEGRAM_BOT_TOKEN"),
+                            chat_id=os.getenv("TELEGRAM_CHAT_ID"),
+                            text=esc_msg,
+                        )
                     log_model_event(
                         engine=engine,
                         event_type="needs_human_review",
@@ -1271,6 +1330,15 @@ def run_drift_check(
         logger.info("Drift run #%d complete: %s", run_id, json.dumps(result))
         return result
     finally:
+        if lock_conn is not None:
+            try:
+                lock_conn.execute(
+                    text("SELECT pg_advisory_unlock(:key)"),
+                    {"key": SIMULATE_ADVISORY_LOCK_KEY},
+                )
+            except Exception:
+                pass
+            lock_conn.close()
         engine.dispose()
 
 

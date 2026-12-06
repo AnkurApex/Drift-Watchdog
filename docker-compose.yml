@@ -54,6 +54,7 @@ services:
       start_period: 15s
 
   api:
+    build: .
     image: drift-watchdog:latest
     container_name: drift-watchdog-api
     depends_on:
@@ -70,6 +71,7 @@ services:
       - MLFLOW_DISABLE_AGENT_HINT=1
       - DATABASE_URL=postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
       - PREDICTION_LOGGING_MODE=${PREDICTION_LOGGING_MODE:-background}
+      - OMP_NUM_THREADS=1
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
       interval: 10s
@@ -105,6 +107,72 @@ services:
       - DRIFT_INTERVAL_SECONDS=${DRIFT_INTERVAL_SECONDS:-30}
       - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
       - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID:-}
+      - DEMO_MODE=${DEMO_MODE:-false}
+
+  simulator:
+    build:
+      context: .
+      dockerfile: Dockerfile.monitor
+    image: drift-watchdog-monitor:latest
+    container_name: drift-watchdog-simulator
+    command: ["uvicorn", "simulator.service:app", "--host", "0.0.0.0", "--port", "8001"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mlflow:
+        condition: service_healthy
+      api:
+        condition: service_healthy
+    ports:
+      - "8001:8001"
+    volumes:
+      - drift_reports:/reports
+      - ./data/splits:/workspace/data/splits:ro
+      - ./artifacts:/workspace/artifacts:ro
+    environment:
+      - MLFLOW_TRACKING_URI=http://mlflow:5000
+      - API_URL=http://api:8000
+      - MLFLOW_DISABLE_AGENT_HINT=1
+      - DO_NOT_TRACK=1
+      - EVIDENTLY_DISABLE_TELEMETRY=1
+      - DATABASE_URL=postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
+      - DRIFT_REPORTS_DIR=/reports
+      - BASELINE_MODEL_VERSION=${BASELINE_MODEL_VERSION:-3}
+      - DEMO_MODE=${DEMO_MODE:-false}
+      - SIMULATE_COOLDOWN_SECONDS=${SIMULATE_COOLDOWN_SECONDS:-10}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health')"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 10s
+
+  dashboard:
+    build:
+      context: .
+      dockerfile: Dockerfile.dashboard
+    container_name: drift-watchdog-dashboard
+    depends_on:
+      postgres:
+        condition: service_healthy
+      mlflow:
+        condition: service_healthy
+    ports:
+      - "8501:8501"
+    volumes:
+      - drift_reports:/reports:ro
+    environment:
+      - DATABASE_URL=postgresql+psycopg2://${DASHBOARD_DB_USER:-dashboard_ro}:${DASHBOARD_DB_PASSWORD:-dashboard_ro_local_secret}@postgres:5432/${POSTGRES_DB:-drift_watchdog}
+      - DASHBOARD_DB_USER=${DASHBOARD_DB_USER:-dashboard_ro}
+      - DASHBOARD_DB_PASSWORD=${DASHBOARD_DB_PASSWORD:-dashboard_ro_local_secret}
+      - MLFLOW_TRACKING_URI=http://mlflow:5000
+      - API_URL=http://api:8000
+      - SIMULATOR_URL=http://simulator:8001
+      - BASELINE_MODEL_VERSION=${BASELINE_MODEL_VERSION:-3}
+      - DEMO_MODE=${DEMO_MODE:-false}
+      - DRIFT_REPORTS_DIR=/reports
+      - DO_NOT_TRACK=1
+      - MLFLOW_DISABLE_AGENT_HINT=1
 
 volumes:
   mlflow_data:

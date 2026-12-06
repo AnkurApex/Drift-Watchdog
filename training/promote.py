@@ -240,6 +240,21 @@ def fetch_holdout_dataset(engine: Engine, holdout_request_ids: list[str]) -> pd.
     return df
 
 
+def _set_classifier_n_jobs(model: Any, n_jobs: Optional[int]) -> Optional[int]:
+    """Temporarily set classifier `n_jobs` when supported and return previous value."""
+    clf = None
+    if hasattr(model, "named_steps") and "classifier" in model.named_steps:
+        clf = model.named_steps["classifier"]
+    elif hasattr(model, "n_jobs"):
+        clf = model
+    if clf is None or not hasattr(clf, "n_jobs"):
+        return None
+    prev = getattr(clf, "n_jobs", None)
+    if n_jobs is not None:
+        clf.set_params(n_jobs=n_jobs)
+    return prev
+
+
 def score_models_on_holdout(
     champion_model: Any,
     challenger_model: Any,
@@ -247,34 +262,42 @@ def score_models_on_holdout(
     n_repeats: int = 15,
 ) -> tuple[np.ndarray, np.ndarray, float, float]:
     """Score both models fresh on `X_holdout` with interleaved order to avoid cache/thermal bias."""
-    if not X_holdout.empty:
-        _ = champion_model.predict_proba(X_holdout)
-        _ = challenger_model.predict_proba(X_holdout)
+    prev_champ_jobs = _set_classifier_n_jobs(champion_model, 1)
+    prev_chal_jobs = _set_classifier_n_jobs(challenger_model, 1)
+    try:
+        if not X_holdout.empty:
+            _ = champion_model.predict_proba(X_holdout)
+            _ = challenger_model.predict_proba(X_holdout)
 
-    champ_times: list[float] = []
-    chal_times: list[float] = []
-    champ_probs = np.empty(len(X_holdout), dtype=np.float64)
-    chal_probs = np.empty(len(X_holdout), dtype=np.float64)
+        champ_times: list[float] = []
+        chal_times: list[float] = []
+        champ_probs = np.empty(len(X_holdout), dtype=np.float64)
+        chal_probs = np.empty(len(X_holdout), dtype=np.float64)
 
-    for idx in range(max(1, n_repeats)):
-        if idx % 2 == 0:
-            t0 = time.perf_counter()
-            champ_probs = np.asarray(champion_model.predict_proba(X_holdout)[:, 1], dtype=np.float64)
-            champ_times.append((time.perf_counter() - t0) * 1000.0)
+        for idx in range(max(1, n_repeats)):
+            if idx % 2 == 0:
+                t0 = time.perf_counter()
+                champ_probs = np.asarray(champion_model.predict_proba(X_holdout)[:, 1], dtype=np.float64)
+                champ_times.append((time.perf_counter() - t0) * 1000.0)
 
-            t1 = time.perf_counter()
-            chal_probs = np.asarray(challenger_model.predict_proba(X_holdout)[:, 1], dtype=np.float64)
-            chal_times.append((time.perf_counter() - t1) * 1000.0)
-        else:
-            t1 = time.perf_counter()
-            chal_probs = np.asarray(challenger_model.predict_proba(X_holdout)[:, 1], dtype=np.float64)
-            chal_times.append((time.perf_counter() - t1) * 1000.0)
+                t1 = time.perf_counter()
+                chal_probs = np.asarray(challenger_model.predict_proba(X_holdout)[:, 1], dtype=np.float64)
+                chal_times.append((time.perf_counter() - t1) * 1000.0)
+            else:
+                t1 = time.perf_counter()
+                chal_probs = np.asarray(challenger_model.predict_proba(X_holdout)[:, 1], dtype=np.float64)
+                chal_times.append((time.perf_counter() - t1) * 1000.0)
 
-            t0 = time.perf_counter()
-            champ_probs = np.asarray(champion_model.predict_proba(X_holdout)[:, 1], dtype=np.float64)
-            champ_times.append((time.perf_counter() - t0) * 1000.0)
+                t0 = time.perf_counter()
+                champ_probs = np.asarray(champion_model.predict_proba(X_holdout)[:, 1], dtype=np.float64)
+                champ_times.append((time.perf_counter() - t0) * 1000.0)
 
-    return champ_probs, chal_probs, float(np.median(champ_times)), float(np.median(chal_times))
+        return champ_probs, chal_probs, float(np.median(champ_times)), float(np.median(chal_times))
+    finally:
+        if prev_champ_jobs is not None:
+            _set_classifier_n_jobs(champion_model, prev_champ_jobs)
+        if prev_chal_jobs is not None:
+            _set_classifier_n_jobs(challenger_model, prev_chal_jobs)
 
 
 def _clear_challenger_alias(client: MlflowClient, model_name: str, alias: str) -> None:

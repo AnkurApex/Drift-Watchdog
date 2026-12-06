@@ -36,13 +36,17 @@ def release_delayed_labels(
     stream_path: Path = STREAM_SPLIT_PATH,
     delay_requests: int = DEFAULT_LABEL_DELAY_REQUESTS,
     ignore_delay: bool = False,
+    label_by_loan_id: Optional[dict[int, int]] = None,
+    request_label_overrides: Optional[dict[str, int]] = None,
 ) -> dict[str, int]:
     """Insert delayed ground-truth labels for logged predictions that lack labels."""
-    if not stream_path.exists():
-        raise FileNotFoundError(f"Stream pool not found at {stream_path}")
-
-    stream_df = pd.read_csv(stream_path, usecols=[ID_COLUMN, TARGET_COLUMN])
-    label_by_loan_id = dict(zip(stream_df[ID_COLUMN].astype(int), stream_df[TARGET_COLUMN].astype(int)))
+    if label_by_loan_id is None:
+        if not stream_path.exists():
+            raise FileNotFoundError(f"Stream pool not found at {stream_path}")
+        stream_df = pd.read_csv(stream_path, usecols=[ID_COLUMN, TARGET_COLUMN])
+        label_by_loan_id = dict(
+            zip(stream_df[ID_COLUMN].astype(int), stream_df[TARGET_COLUMN].astype(int))
+        )
 
     with engine.connect() as conn:
         preds = conn.execute(
@@ -68,11 +72,20 @@ def release_delayed_labels(
 
     to_insert: list[dict[str, object]] = []
     for row in eligible:
-        loan_id = extract_loan_id(str(row["request_id"]))
+        req_id = str(row["request_id"])
+        if request_label_overrides is not None and req_id in request_label_overrides:
+            to_insert.append(
+                {
+                    "request_id": req_id,
+                    "true_label": int(request_label_overrides[req_id]),
+                }
+            )
+            continue
+        loan_id = extract_loan_id(req_id)
         if loan_id is not None and loan_id in label_by_loan_id:
             to_insert.append(
                 {
-                    "request_id": str(row["request_id"]),
+                    "request_id": req_id,
                     "true_label": int(label_by_loan_id[loan_id]),
                 }
             )

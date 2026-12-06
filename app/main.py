@@ -143,6 +143,75 @@ def create_app(
             latency_ms=latency_ms,
         )
 
+    @app.post("/predict_batch", response_model=list[PredictionResponse], tags=["inference"])
+    def predict_batch(
+        payloads: list[LoanApplication],
+        request: Request,
+        background_tasks: BackgroundTasks,
+    ) -> list[PredictionResponse]:
+        loader_inst: ModelRegistryLoader = request.app.state.model_loader
+        logger_inst: PredictionLogger = request.app.state.prediction_logger
+        if loader_inst.state is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=f"Model not loaded ({loader_inst.last_error or 'call POST /reload'}).",
+            )
+        if not payloads:
+            return []
+
+        req_ids = [p.request_id or str(uuid.uuid4()) for p in payloads]
+        feat_dicts = [p.model_dump(by_alias=True, exclude={"request_id"}) for p in payloads]
+
+        start = time.perf_counter()
+        probs, labels, state = loader_inst.predict_batch(feat_dicts)
+        latency_ms = round((time.perf_counter() - start) * 1000.0, 3)
+
+        now_ts = datetime.now(timezone.utc)
+        records: list[PredictionRecord] = []
+        responses: list[PredictionResponse] = []
+        for req_id, feats, prob, label in zip(req_ids, feat_dicts, probs, labels):
+            rounded_prob = round(prob, 6)
+            if logger_inst.mode != "off":
+                records.append(
+                    PredictionRecord(
+                        request_id=req_id,
+                        created_at=now_ts,
+                        features=feats,
+                        default_probability=rounded_prob,
+                        prediction=label,
+                        model_name=state.model_name,
+                        model_alias=state.model_alias,
+                        model_version=state.model_version,
+                        latency_ms=latency_ms,
+                    )
+                )
+            responses.append(
+                PredictionResponse(
+                    request_id=req_id,
+                    default_probability=rounded_prob,
+                    prediction=label,
+                    model_name=state.model_name,
+                    model_alias=state.model_alias,
+                    model_version=state.model_version,
+                    latency_ms=latency_ms,
+                )
+            )
+
+        if records:
+            if hasattr(logger_inst, "log_predictions_batch"):
+                if logger_inst.mode == "sync":
+                    logger_inst.log_predictions_batch(records)
+                else:
+                    background_tasks.add_task(logger_inst.log_predictions_batch, records)
+            else:
+                for rec in records:
+                    if logger_inst.mode == "sync":
+                        logger_inst.log_prediction(rec)
+                    else:
+                        background_tasks.add_task(logger_inst.log_prediction, rec)
+
+        return responses
+
     @app.post("/reload", response_model=ReloadResponse, tags=["system"])
     def reload_model(request: Request) -> ReloadResponse:
         loader_inst: ModelRegistryLoader = request.app.state.model_loader

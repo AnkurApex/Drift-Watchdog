@@ -109,6 +109,33 @@ drift-watchdog/
   - *After promotion (`v12`):* On fresh `multi` traffic (`Runs #4–5`), `v12` recorded `0` drifted features on Run #4 (`consecutive_count = 0`) and recovered to `rolling_auc = 0.7219`, `rolling_f1 = 0.4204` (Run #5, `1,500` labels) -> `0.7357` AUC / `0.4349` F1 (Run #6, `2,000` labels). Evaluated directly on `2,000` fresh out-of-sample rows each: on **`fresh_multi_2000`**, `v12` scored **`F1 = 0.3796, AUC = 0.6997`** vs `v3` `F1 = 0.3055, AUC = 0.6351`; on **`fresh_stable_2000`**, `v12` retained **`F1 = 0.4694, AUC = 0.7953`** vs `v3` `F1 = 0.5152, AUC = 0.8276`.
 - **Hot Rollback (`python -m training.rollback` without restarting `monitor`):** Restored `@champion` and `/health` back to `v3`, logged `rolled_back` in `model_events`, and switched the un-restarted `monitor` container back to `v3`'s reference on its next tick (`0` drifted features on stable traffic).
 
+## Phase 8: Live Monitoring Dashboard (Streamlit)
+
+- **Read-only dashboard ([`dashboard/app.py`](dashboard/app.py), `dashboard` service on `:8501`):** Auto-refreshes live sections via `@st.fragment(run_every="10s")` and caches SQL aggregations via `@st.cache_data(ttl=10)`. All SQL lives in [`dashboard/queries.py`](dashboard/queries.py), all Plotly figures with IST (`Asia/Kolkata`) axes and `add_vline` lifecycle event markers live in [`dashboard/charts.py`](dashboard/charts.py), and MLflow alias / `/health` status lives in [`dashboard/mlflow_info.py`](dashboard/mlflow_info.py).
+- **Sections:** Status bar (`@champion`, `@challenger`, `/health`, open episode, last lifecycle transition), requests/min & total traffic, per-minute `p50`/`p95` latency split by `model_version`, drift score + threshold over runs, latest per-feature drift bar chart, rolling AUC & F1 with shaded baseline `± 2σ` bands, label-free predicted default rate per 500-request block (bounded to the latest `50,000` rows), events timeline table, and embedded Evidently HTML report dropdown (`drift_reports:/reports:ro`).
+- **Read-only database role (`dashboard_ro`):** Automatically provisioned for fresh volumes in [`db/init.sql`](db/init.sql). On an **existing** PostgreSQL volume (since `init.sql` only executes on initial volume creation), run the one-time grant via `psql` without `docker compose down -v`:
+  ```sql
+  CREATE ROLE dashboard_ro WITH LOGIN PASSWORD 'dashboard_ro_local_secret';
+  GRANT CONNECT ON DATABASE drift_watchdog TO dashboard_ro;
+  GRANT USAGE ON SCHEMA public TO dashboard_ro;
+  GRANT SELECT ON ALL TABLES IN SCHEMA public TO dashboard_ro;
+  ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO dashboard_ro;
+  ```
+- **Tests ([`tests/test_phase8_dashboard.py`](tests/test_phase8_dashboard.py)):** Covers zero-SQL separation in `app.py`, empty/populated query & chart builds, `streamlit.testing.v1.AppTest` empty and populated smoke tests, a `50,000`-row query responsiveness benchmark (`< 2.0s`), and live `dashboard_ro` `INSERT` permission denial + HTTP `200` verification on `:8501`.
+
+## Phase 9: Interactive Drift Simulation & Reset
+
+- **FastAPI simulator service ([`simulator/service.py`](simulator/service.py), [`simulator/transforms.py`](simulator/transforms.py), `simulator` service on `:8001`):** Exposes `POST /simulate`, `GET /simulate/status`, and `POST /reset` driven asynchronously from [`dashboard/simulator_client.py`](dashboard/simulator_client.py) with live progress checklists and automatic button disabling while a run is active.
+- **Three scenarios (sudden & gradual linear ramp):**
+  - **`harmful` (`income x1.8, loan_amount x1.6, LTV x1.4`, `5,000` rows):** Triggers alert + staged retrain (`2,000` labels first, automatic retry at `4,500` labels if rejected) -> **`promoted`** (`5/5` consecutive seeded runs promoted on attempt 1 in `20.7s–42.2s` end-to-end on local Docker via `POST /predict_batch`, in-memory reference caching, and `4,500` delayed labels).
+  - **`harmless` (`income x2.5`, `3,000` rows):** Fires data drift rule and trains a challenger -> **`rejected`** cleanly by the gate.
+  - **`concept` (`LTV > 75` probabilistic label flip, `3,000` rows):** Input features remain unchanged (`0` drift-rule triggers across all windows) while **`rolling_performance_guard`** fires at `2,000` labels with `weighted_drift = 0.0` and `drifted_features_count = 0`.
+- **Public demo safety (`DEMO_MODE`):**
+  - `POST /simulate` and `POST /reset` return HTTP `403` when `DEMO_MODE=false`.
+  - Concurrent `POST /simulate` requests return HTTP `409`, cooldowns prevent spam between runs, a PostgreSQL advisory lock (`90210`) prevents `monitor` background ticks from colliding with active simulations, and Telegram outbound alerts are disabled (`telegram_disabled_demo_mode`) when `DEMO_MODE=true`.
+  - `POST /reset` cancels any active simulation, truncates operational Postgres tables (`predictions`, `labels`, `drift_runs`, `feature_drift_scores`, `alerts`, `model_events`), moves `@champion` back to `BASELINE_MODEL_VERSION` (`v3`), clears `@challenger` (never deleting MLflow model versions), and verifies `POST /reload` + `/health`.
+- **Tests ([`tests/test_phase9_simulator.py`](tests/test_phase9_simulator.py)):** Covers exact multiplier & null preservation, `LTV > 75` segment isolation for concept drift, monotonic gradual ramp, `DEMO_MODE=false` `403` gating, `409` concurrency lock, repeated 3-cycle `POST /reset`, dashboard demo controls `AppTest`, and live end-to-end verification across all three scenarios + mid-run resets.
+
 ## Limitations
 
 - **`POST /reload` has no authentication:** Acceptable for local development and portfolio demos; in production, administrative reload/promotion endpoints must be protected with authentication and RBAC.

@@ -130,3 +130,17 @@ CREATE TABLE IF NOT EXISTS model_events (
 
 CREATE INDEX IF NOT EXISTS idx_model_events_created_at
     ON model_events (created_at DESC);
+
+-- Phase 8: Read-only database role for the Streamlit monitoring dashboard
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'dashboard_ro') THEN
+        CREATE ROLE dashboard_ro LOGIN PASSWORD 'dashboard_ro_local_secret';
+    END IF;
+END
+$$;
+
+GRANT CONNECT ON DATABASE drift_watchdog TO dashboard_ro;
+GRANT USAGE ON SCHEMA public TO dashboard_ro;
+GRANT SELECT ON ALL TABLES IN SCHEMA public TO dashboard_ro;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO dashboard_ro;

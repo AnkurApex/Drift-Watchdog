@@ -1,2 +1,1 @@
-# Package marker for Streamlit dashboard (Phase 8).
-
+"""Streamlit monitoring dashboard package for Drift Watchdog."""
