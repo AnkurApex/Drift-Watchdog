@@ -7,7 +7,6 @@ import sys
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from types import SimpleNamespace
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
@@ -102,9 +101,13 @@ class _FakeModelLoader(ModelRegistryLoader):
 
 
 def test_health_predict_request_id_and_reload_mocked() -> None:
-    """Verify /health, /predict, request_id, unseen categories, nulls, 422s, and /reload."""
+    """Verify /health, /predict, request_id, unseen categories, nulls, 422s, and /reload auth."""
     loader = _FakeModelLoader(initial_version="3")
-    app = create_app(loader=loader, prediction_logger=PostgresPredictionLogger(mode="off"))
+    app = create_app(
+        loader=loader,
+        prediction_logger=PostgresPredictionLogger(mode="off"),
+        admin_token="test-admin-token",
+    )
 
     with TestClient(app) as client:
         health_resp = client.get("/health")
@@ -152,9 +155,16 @@ def test_health_predict_request_id_and_reload_mocked() -> None:
         assert client.post("/predict", json=dict(payload, income=-10.0)).status_code == 422
         assert client.post("/predict", json=dict(payload, unknown_col="x")).status_code == 422
 
-        # 6. Move alias to v2 and hot-reload -> switches to v2 (prob=0.62 -> prediction 1)
+        # 6. /reload requires X-Admin-Token matching ADMIN_TOKEN -> 401 when missing/wrong
         loader.active_version = "2"
-        reload_resp = client.post("/reload")
+        missing_tok_resp = client.post("/reload")
+        assert missing_tok_resp.status_code == 401
+
+        wrong_tok_resp = client.post("/reload", headers={"X-Admin-Token": "wrong-token"})
+        assert wrong_tok_resp.status_code == 401
+
+        # Valid X-Admin-Token reloads to v2 (prob=0.62 -> prediction 1)
+        reload_resp = client.post("/reload", headers={"X-Admin-Token": "test-admin-token"})
         assert reload_resp.status_code == 200
         assert reload_resp.json()["previous_version"] == "3"
         assert reload_resp.json()["current_version"] == "2"
@@ -188,24 +198,29 @@ def test_live_docker_reload_and_predict() -> None:
     import requests
     from mlflow import MlflowClient
 
+    from training.rollback import admin_headers
+
     client_mlflow = MlflowClient(tracking_uri="http://127.0.0.1:5000")
     orig = str(client_mlflow.get_model_version_by_alias(REGISTERED_MODEL_NAME, CHAMPION_ALIAS).version)
     payload = _sample_loan_payload()
+    headers = admin_headers()
     try:
         assert requests.get("http://127.0.0.1:8000/health", timeout=10).json()["model_version"] == orig
         resp = requests.post("http://127.0.0.1:8000/predict", json=payload, timeout=10)
         assert resp.status_code == 200
         uuid.UUID(resp.json()["request_id"])
 
+        assert requests.post("http://127.0.0.1:8000/reload", timeout=10).status_code == 401
+
         target = "2" if orig != "2" else "1"
         client_mlflow.set_registered_model_alias(REGISTERED_MODEL_NAME, CHAMPION_ALIAS, target)
-        reload_resp = requests.post("http://127.0.0.1:8000/reload", timeout=30)
+        reload_resp = requests.post("http://127.0.0.1:8000/reload", headers=headers, timeout=30)
         assert reload_resp.status_code == 200
         assert reload_resp.json()["current_version"] == target
         assert requests.get("http://127.0.0.1:8000/health", timeout=10).json()["model_version"] == target
     finally:
         client_mlflow.set_registered_model_alias(REGISTERED_MODEL_NAME, CHAMPION_ALIAS, orig)
-        requests.post("http://127.0.0.1:8000/reload", timeout=30)
+        requests.post("http://127.0.0.1:8000/reload", headers=headers, timeout=30)
 
 
 if __name__ == "__main__":

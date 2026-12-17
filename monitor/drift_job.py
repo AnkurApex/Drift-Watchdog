@@ -12,7 +12,6 @@ import json
 import logging
 import signal
 import sys
-import time
 from datetime import datetime, timezone
 from pathlib import Path
 from threading import Event, Lock, Thread
@@ -22,13 +21,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-import mlflow
-import mlflow.sklearn
 import pandas as pd
-from evidently import DataDefinition, Dataset, Report
-from evidently.presets import DataDriftPreset
-from mlflow import MlflowClient
-from mlflow.exceptions import MlflowException
 from sklearn.metrics import f1_score, roc_auc_score
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine
@@ -258,6 +251,9 @@ def load_validation_prediction_reference(
     cache_dir: Path = REPORTS_DIR / "cache",
 ) -> pd.DataFrame:
     """Return validation-set predicted probabilities for `model_version` (cached)."""
+    import mlflow
+    import mlflow.sklearn
+
     cache_dir.mkdir(parents=True, exist_ok=True)
     cache_file = cache_dir / f"val_ref_predictions_v{model_version}.csv"
     if cache_file.exists():
@@ -291,6 +287,8 @@ def resolve_champion_version(
     champion_alias: str = CHAMPION_ALIAS,
 ) -> tuple[str, Optional[str]]:
     """Return active @champion `(version, run_id)` from MLflow, or `(fallback, None)`."""
+    from mlflow import MlflowClient
+
     uri = tracking_uri or os.getenv("MLFLOW_TRACKING_URI", MLFLOW_TRACKING_URI)
     try:
         client = MlflowClient(tracking_uri=uri)
@@ -318,6 +316,8 @@ def load_version_monitoring_artifacts(
     imp_cache = version_cache / "feature_importances.json"
 
     if run_id is not None and not (feat_cache.exists() and pred_cache.exists() and imp_cache.exists()):
+        from mlflow import MlflowClient
+
         uri = tracking_uri or os.getenv("MLFLOW_TRACKING_URI", MLFLOW_TRACKING_URI)
         try:
             client = MlflowClient(tracking_uri=uri)
@@ -415,6 +415,9 @@ def compute_drift_report(
     categorical_features: list[str] = CATEGORICAL_FEATURES,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], Any]:
     """Run Evidently 0.7.23 DataDriftPreset on features and optional prediction column."""
+    from evidently import DataDefinition, Dataset, Report
+    from evidently.presets import DataDriftPreset
+
     feature_cols = numeric_features + categorical_features
     defn = DataDefinition(
         numerical_columns=numeric_features,
@@ -716,6 +719,7 @@ def _execute_retrain_and_gate(
     api_url: str = API_URL,
     auto_promote: bool = AUTO_PROMOTE_CHALLENGER,
     cooldown_requests: Optional[int] = None,
+    model_tags: Optional[dict[str, str]] = None,
 ) -> dict[str, Any]:
     """Run guarded retrain and, when registered & enabled, run the promotion gate."""
     retrain_kwargs: dict[str, Any] = {
@@ -726,6 +730,8 @@ def _execute_retrain_and_gate(
     }
     if cooldown_requests is not None:
         retrain_kwargs["cooldown_requests"] = int(cooldown_requests)
+    if model_tags is not None:
+        retrain_kwargs["model_tags"] = model_tags
     retrain_res = retrain_from_db(**retrain_kwargs)
     if retrain_res.get("status") == "challenger_registered" and auto_promote:
         promo_res = evaluate_and_promote(
@@ -763,20 +769,13 @@ def _run_retrain_async(
     except Exception as exc:
         logger.exception("Background retrain failed for alert #%s: %s", alert_id, exc)
     finally:
-        if lock_conn is not None:
-            try:
-                lock_conn.execute(
-                    text("SELECT pg_advisory_unlock(:key)"),
-                    {"key": SIMULATE_ADVISORY_LOCK_KEY},
-                )
-            except Exception:
-                pass
-            lock_conn.close()
         engine.dispose()
         _RETRAIN_LOCK.release()
 
 
 def _has_pending_challenger(tracking_uri: Optional[str]) -> bool:
+    from mlflow import MlflowClient
+
     uri = tracking_uri or os.getenv("MLFLOW_TRACKING_URI", MLFLOW_TRACKING_URI)
     try:
         client = MlflowClient(tracking_uri=uri)

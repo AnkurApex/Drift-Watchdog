@@ -15,13 +15,9 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-import mlflow
-import mlflow.sklearn
 import numpy as np
 import pandas as pd
 import requests
-from mlflow import MlflowClient
-from mlflow.exceptions import MlflowException
 from sklearn.metrics import f1_score, roc_auc_score
 from sqlalchemy import bindparam, create_engine, text
 from sqlalchemy.engine import Engine
@@ -47,7 +43,7 @@ from training.config import (
     TARGET_COLUMN,
 )
 from training.retrain import log_model_event
-from training.rollback import reload_and_verify_api
+from training.rollback import admin_headers, reload_and_verify_api
 
 logger = logging.getLogger("drift_watchdog.promote")
 
@@ -300,7 +296,7 @@ def score_models_on_holdout(
             _set_classifier_n_jobs(challenger_model, prev_chal_jobs)
 
 
-def _clear_challenger_alias(client: MlflowClient, model_name: str, alias: str) -> None:
+def _clear_challenger_alias(client: Any, model_name: str, alias: str) -> None:
     try:
         client.delete_registered_model_alias(model_name, alias)
     except Exception:
@@ -327,6 +323,11 @@ def evaluate_and_promote(
     bootstrap_seed: int = RANDOM_STATE,
 ) -> dict[str, Any]:
     """Compare @champion vs @challenger on MLflow holdout and promote, reject, or rollback."""
+    import mlflow
+    import mlflow.sklearn
+    from mlflow import MlflowClient
+    from mlflow.exceptions import MlflowException
+
     uri = tracking_uri or os.getenv("MLFLOW_TRACKING_URI", MLFLOW_TRACKING_URI)
     mlflow.set_tracking_uri(uri)
     client = MlflowClient(tracking_uri=uri)
@@ -437,7 +438,11 @@ def evaluate_and_promote(
     if not reload_ok:
         client.set_registered_model_alias(name=model_name, alias=champion_alias, version=champ_ver)
         try:
-            requests.post(f"{api_url.rstrip('/')}/reload", timeout=10.0)
+            requests.post(
+                f"{api_url.rstrip('/')}/reload",
+                headers=admin_headers(),
+                timeout=10.0,
+            )
         except Exception:
             pass
         client.set_model_version_tag(model_name, chal_ver, "gate_decision", "rolled_back")

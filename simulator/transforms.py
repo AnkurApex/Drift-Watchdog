@@ -12,7 +12,6 @@ from simulator.replay import row_to_payload
 from training.config import (
     CONCEPT_DRIFT_FLIP_PROB,
     CONCEPT_DRIFT_LTV_CUTOFF,
-    ID_COLUMN,
     TARGET_COLUMN,
 )
 

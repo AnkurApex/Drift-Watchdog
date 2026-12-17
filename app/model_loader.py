@@ -8,10 +8,7 @@ from datetime import datetime, timezone
 from threading import Lock, RLock
 from typing import Any, Optional
 
-import mlflow
-import mlflow.sklearn
 import pandas as pd
-from mlflow import MlflowClient
 
 from training.config import (
     CHAMPION_ALIAS,
@@ -68,6 +65,10 @@ class ModelRegistryLoader:
 
     def load(self) -> LoadedModelState:
         """Load the model holding `self.model_alias` off-lock, then swap atomically."""
+        import mlflow
+        import mlflow.sklearn
+        from mlflow import MlflowClient
+
         with self._reload_lock:
             try:
                 mlflow.set_tracking_uri(self.tracking_uri)

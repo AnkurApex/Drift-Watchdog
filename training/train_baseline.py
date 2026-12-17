@@ -13,12 +13,8 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-import mlflow
-import mlflow.sklearn
 import numpy as np
 import pandas as pd
-from mlflow import MlflowClient
-from mlflow.models import infer_signature
 from sklearn.compose import ColumnTransformer
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.impute import SimpleImputer
@@ -36,6 +32,8 @@ from xgboost import XGBClassifier
 
 from training.config import (
     ARTIFACTS_DIR,
+    BASELINE_TAG_KEY,
+    BASELINE_TAG_VALUE,
     CATEGORICAL_FEATURES,
     CHAMPION_ALIAS,
     FEATURE_COLUMNS,
@@ -192,6 +190,11 @@ def train_and_log_baselines(
     artifacts_dir: Path = ARTIFACTS_DIR,
 ) -> dict[str, Any]:
     """Train all baseline variants, log to MLflow, and tag the best model as champion."""
+    import mlflow
+    import mlflow.sklearn
+    from mlflow import MlflowClient
+    from mlflow.models import infer_signature
+
     if not train_path.exists() or not val_path.exists():
         raise FileNotFoundError(
             f"Missing split files ({train_path}, {val_path}). Run `python -m training.split_data` first."
@@ -278,6 +281,7 @@ def train_and_log_baselines(
                 signature=signature,
                 input_example=input_example,
                 serialization_format="cloudpickle",
+                pip_requirements=["scikit-learn", "xgboost", "pandas", "numpy"],
                 registered_model_name=REGISTERED_MODEL_NAME,
             )
 
@@ -294,10 +298,17 @@ def train_and_log_baselines(
 
     best = max(run_results, key=lambda r: (r["metrics"]["val_roc_auc"], r["metrics"]["val_f1"]))
     if best["registered_version"] is not None:
+        best_version = str(best["registered_version"])
         client.set_registered_model_alias(
             name=REGISTERED_MODEL_NAME,
             alias=CHAMPION_ALIAS,
-            version=str(best["registered_version"]),
+            version=best_version,
+        )
+        client.set_model_version_tag(
+            name=REGISTERED_MODEL_NAME,
+            version=best_version,
+            key=BASELINE_TAG_KEY,
+            value=BASELINE_TAG_VALUE,
         )
 
     best_imp_path = artifacts_dir / "feature_importances.json"

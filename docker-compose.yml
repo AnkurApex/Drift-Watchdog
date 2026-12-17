@@ -53,6 +53,23 @@ services:
       retries: 6
       start_period: 15s
 
+  bootstrap:
+    build:
+      context: .
+      dockerfile: Dockerfile.monitor
+    image: drift-watchdog-monitor:latest
+    depends_on:
+      mlflow:
+        condition: service_healthy
+    volumes:
+      - ./data/splits:/workspace/data/splits:ro
+      - ./artifacts:/workspace/artifacts:ro
+    environment:
+      - MLFLOW_TRACKING_URI=http://mlflow:5000
+      - MLFLOW_DISABLE_AGENT_HINT=1
+    command: ["python", "-m", "training.bootstrap"]
+    restart: "no"
+
   api:
     build: .
     image: drift-watchdog:latest
@@ -60,6 +77,8 @@ services:
     depends_on:
       mlflow:
         condition: service_healthy
+      bootstrap:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
     ports:
@@ -71,6 +90,7 @@ services:
       - MLFLOW_DISABLE_AGENT_HINT=1
       - DATABASE_URL=postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
       - PREDICTION_LOGGING_MODE=${PREDICTION_LOGGING_MODE:-background}
+      - ADMIN_TOKEN=${ADMIN_TOKEN:-}
       - OMP_NUM_THREADS=1
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
@@ -90,6 +110,8 @@ services:
         condition: service_healthy
       mlflow:
         condition: service_healthy
+      bootstrap:
+        condition: service_completed_successfully
     volumes:
       - drift_reports:/reports
       - ./data/splits:/workspace/data/splits:ro
@@ -107,6 +129,7 @@ services:
       - DRIFT_INTERVAL_SECONDS=${DRIFT_INTERVAL_SECONDS:-30}
       - TELEGRAM_BOT_TOKEN=${TELEGRAM_BOT_TOKEN:-}
       - TELEGRAM_CHAT_ID=${TELEGRAM_CHAT_ID:-}
+      - ADMIN_TOKEN=${ADMIN_TOKEN:-}
       - DEMO_MODE=${DEMO_MODE:-false}
 
   simulator:
@@ -121,10 +144,12 @@ services:
         condition: service_healthy
       mlflow:
         condition: service_healthy
+      bootstrap:
+        condition: service_completed_successfully
       api:
         condition: service_healthy
     ports:
-      - "8001:8001"
+      - "127.0.0.1:8001:8001"
     volumes:
       - drift_reports:/reports
       - ./data/splits:/workspace/data/splits:ro
@@ -138,6 +163,7 @@ services:
       - DATABASE_URL=postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB}
       - DRIFT_REPORTS_DIR=/reports
       - BASELINE_MODEL_VERSION=${BASELINE_MODEL_VERSION:-3}
+      - ADMIN_TOKEN=${ADMIN_TOKEN:-}
       - DEMO_MODE=${DEMO_MODE:-false}
       - SIMULATE_COOLDOWN_SECONDS=${SIMULATE_COOLDOWN_SECONDS:-10}
     healthcheck:
@@ -157,6 +183,8 @@ services:
         condition: service_healthy
       mlflow:
         condition: service_healthy
+      bootstrap:
+        condition: service_completed_successfully
     ports:
       - "8501:8501"
     volumes:

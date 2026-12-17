@@ -18,7 +18,6 @@ if str(PROJECT_ROOT) not in sys.path:
 import httpx
 import pandas as pd
 from fastapi import FastAPI, HTTPException
-from mlflow import MlflowClient
 from pydantic import BaseModel, Field
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import Engine
@@ -27,9 +26,9 @@ from db.logger import build_database_url
 from monitor.drift_job import _execute_retrain_and_gate, ensure_drift_tables, run_drift_check
 from simulator.release_labels import release_delayed_labels
 from simulator.transforms import SCENARIO_PRESETS, build_scenario_rows
+from training.bootstrap import resolve_baseline_version
 from training.config import (
     API_URL,
-    BASELINE_MODEL_VERSION,
     CHALLENGER_ALIAS,
     CHAMPION_ALIAS,
     DEFAULT_LABEL_DELAY_REQUESTS,
@@ -40,6 +39,8 @@ from training.config import (
     RETRAIN_MIN_LABELLED,
     SIMULATE_ADVISORY_LOCK_KEY,
     SIMULATE_COOLDOWN_SECONDS,
+    SIMULATION_SOURCE_VALUE,
+    SOURCE_TAG_KEY,
     STREAM_SPLIT_PATH,
     TARGET_COLUMN,
     TRAIN_SPLIT_PATH,
@@ -359,6 +360,7 @@ def _run_simulation_worker(
                             alert_id=active_alert_id,
                             api_url=target_api,
                             auto_promote=True,
+                            model_tags={SOURCE_TAG_KEY: SIMULATION_SOURCE_VALUE},
                         )
                         retrain_attempts += 1
                         latest_decision, latest_metrics = _extract_decision(retrain_res)
@@ -392,6 +394,7 @@ def _run_simulation_worker(
                 api_url=target_api,
                 auto_promote=True,
                 cooldown_requests=0,
+                model_tags={SOURCE_TAG_KEY: SIMULATION_SOURCE_VALUE},
             )
             retrain_attempts += 1
             latest_decision, latest_metrics = _extract_decision(retry_res)
@@ -434,10 +437,9 @@ def reset_system_state(
     tracking_uri: Optional[str] = None,
     api_url: Optional[str] = None,
     reports_dir: Optional[Path] = None,
-    baseline_version: str = BASELINE_MODEL_VERSION,
+    baseline_version: Optional[str] = None,
 ) -> dict[str, Any]:
-    """Truncate operational tables, restore @champion to baseline version, clear @challenger, and reload API."""
-    global _WORKER_THREAD
+    """Truncate operational tables, restore @champion to baseline, delete simulation versions, and reload API."""
     _CANCEL_EVENT.set()
     worker = _WORKER_THREAD
     if worker is not None and worker.is_alive():
@@ -481,11 +483,18 @@ def reset_system_state(
         for html_file in rep_dir.glob("drift_report_*.html"):
             html_file.unlink(missing_ok=True)
 
+    from mlflow import MlflowClient
+
     client = MlflowClient(tracking_uri=mlflow_uri)
+    target_baseline = (
+        str(baseline_version)
+        if baseline_version is not None
+        else resolve_baseline_version(client, model_name=REGISTERED_MODEL_NAME)
+    )
     client.set_registered_model_alias(
         name=REGISTERED_MODEL_NAME,
         alias=CHAMPION_ALIAS,
-        version=str(baseline_version),
+        version=target_baseline,
     )
     try:
         client.delete_registered_model_alias(
@@ -495,8 +504,17 @@ def reset_system_state(
     except Exception:
         pass
 
+    deleted_versions: list[str] = []
+    for mv in client.search_model_versions(f"name='{REGISTERED_MODEL_NAME}'"):
+        ver = str(mv.version)
+        if ver == target_baseline:
+            continue
+        if (mv.tags or {}).get(SOURCE_TAG_KEY) == SIMULATION_SOURCE_VALUE:
+            client.delete_model_version(name=REGISTERED_MODEL_NAME, version=ver)
+            deleted_versions.append(ver)
+
     reload_ok, reload_detail = reload_and_verify_api(
-        expected_version=str(baseline_version),
+        expected_version=target_baseline,
         api_url=target_api,
     )
     if not reload_ok:
@@ -529,8 +547,9 @@ def reset_system_state(
 
     return {
         "status": "reset",
-        "champion_version": str(baseline_version),
+        "champion_version": target_baseline,
         "challenger_version": None,
+        "deleted_simulation_versions": deleted_versions,
         "api_reloaded": True,
         "api_detail": reload_detail,
     }

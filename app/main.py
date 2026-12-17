@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import logging
 import os
 import sys
@@ -22,6 +23,7 @@ from fastapi import BackgroundTasks, FastAPI, HTTPException, Request, status
 from app.model_loader import ModelRegistryLoader
 from app.schemas import HealthResponse, LoanApplication, PredictionResponse, ReloadResponse
 from db.logger import PostgresPredictionLogger, PredictionLogger, PredictionRecord
+from training.config import ADMIN_TOKEN_HEADER
 
 logger = logging.getLogger("drift_watchdog.api")
 
@@ -29,8 +31,10 @@ logger = logging.getLogger("drift_watchdog.api")
 def create_app(
     loader: ModelRegistryLoader | None = None,
     prediction_logger: PredictionLogger | None = None,
+    admin_token: str | None = None,
 ) -> FastAPI:
     """Build the FastAPI app with injected or default MLflow loader and DB logger."""
+    expected_admin_token = admin_token if admin_token is not None else os.getenv("ADMIN_TOKEN", "")
     model_loader = loader or ModelRegistryLoader(
         tracking_uri=os.getenv("MLFLOW_TRACKING_URI"),
         model_name=os.getenv("MLFLOW_MODEL_NAME"),
@@ -214,6 +218,14 @@ def create_app(
 
     @app.post("/reload", response_model=ReloadResponse, tags=["system"])
     def reload_model(request: Request) -> ReloadResponse:
+        provided_token = request.headers.get(ADMIN_TOKEN_HEADER, "")
+        if not expected_admin_token or not provided_token or not hmac.compare_digest(
+            provided_token, expected_admin_token
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail=f"Missing or invalid {ADMIN_TOKEN_HEADER} header.",
+            )
         loader_inst: ModelRegistryLoader = request.app.state.model_loader
         prev_state = loader_inst.state
         previous_version = prev_state.model_version if prev_state else None

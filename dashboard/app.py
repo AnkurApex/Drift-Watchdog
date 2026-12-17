@@ -41,7 +41,7 @@ from dashboard.simulator_client import (
     trigger_reset,
     trigger_simulation,
 )
-from training.config import BASELINE_MODEL_VERSION, REPORTS_DIR
+from training.config import REPORTS_DIR
 
 _SCENARIO_LABELS = {
     "harmful": "Harmful drift (income x1.8, amount x1.6, LTV x1.4)",
@@ -200,12 +200,14 @@ def render_live_monitoring(engine: Engine, window_hours: int) -> None:
 
 
 @st.fragment(run_every="3s")
-def render_simulation_controls() -> None:
+def render_simulation_controls(baseline_version: Optional[str] = None) -> None:
     """Interactive drift simulation controls and live checklist driven by /simulate/status."""
     status = fetch_simulation_status()
     demo_enabled = bool(status.get("demo_mode"))
     reachable = bool(status.get("reachable"))
     is_running = bool(status.get("running"))
+    if baseline_version is None:
+        baseline_version = fetch_registry_and_api_status().get("baseline_version")
 
     if demo_enabled:
         st.warning("Simulated drift demo mode active — Telegram alerts are disabled.")
@@ -241,8 +243,9 @@ def render_simulation_controls() -> None:
             )
         with c_reset:
             st.write("")
+            reset_label = f"Reset (v{baseline_version})" if baseline_version else "Reset (baseline)"
             reset_clicked = st.button(
-                f"Reset (v{BASELINE_MODEL_VERSION})",
+                reset_label,
                 use_container_width=True,
                 disabled=is_running or not demo_enabled or not reachable,
             )

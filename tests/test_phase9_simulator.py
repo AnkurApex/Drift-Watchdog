@@ -8,15 +8,12 @@ import time
 from pathlib import Path
 from unittest.mock import patch
 
-import mlflow
-import mlflow.sklearn
 import numpy as np
 import pandas as pd
 import pytest
 import requests
 import streamlit as st
 from fastapi.testclient import TestClient
-from mlflow import MlflowClient
 from sklearn.linear_model import LogisticRegression
 from sqlalchemy import create_engine, text
 from streamlit.testing.v1 import AppTest
@@ -34,12 +31,15 @@ from simulator.transforms import (
 )
 from tests.test_phase8_dashboard import _create_sqlite_schema
 from training.config import (
+    BASELINE_TAG_KEY,
+    BASELINE_TAG_VALUE,
     CHALLENGER_ALIAS,
     CHAMPION_ALIAS,
     FEATURE_COLUMNS,
     ID_COLUMN,
-    NUMERIC_FEATURES,
     REGISTERED_MODEL_NAME,
+    SIMULATION_SOURCE_VALUE,
+    SOURCE_TAG_KEY,
     TARGET_COLUMN,
 )
 
@@ -184,6 +184,10 @@ def test_reset_restores_db_aliases_and_reload_three_times(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    import mlflow
+    import mlflow.sklearn
+    from mlflow import MlflowClient
+
     db_file = tmp_path / "reset_test.db"
     db_url = f"sqlite:///{db_file}"
     engine = create_engine(db_url)
@@ -200,18 +204,34 @@ def test_reset_restores_db_aliases_and_reload_three_times(
         X = np.array([[0.0, 1.0], [1.0, 0.0], [0.2, 0.8], [0.8, 0.2]])
         y = np.array([0, 1, 0, 1])
         clf = LogisticRegression().fit(X, y)
-        for _ in range(4):
-            mlflow.sklearn.log_model(clf, name="model", registered_model_name=REGISTERED_MODEL_NAME)
+        for _ in range(3):
+            mlflow.sklearn.log_model(
+                clf,
+                name="model",
+                pip_requirements=["scikit-learn"],
+                registered_model_name=REGISTERED_MODEL_NAME,
+            )
 
     ml_client = MlflowClient(tracking_uri=tracking_uri)
+    ml_client.set_model_version_tag(REGISTERED_MODEL_NAME, "3", BASELINE_TAG_KEY, BASELINE_TAG_VALUE)
+
     monkeypatch.setenv("DEMO_MODE", "true")
-    monkeypatch.setenv("BASELINE_MODEL_VERSION", "3")
     monkeypatch.setenv("DATABASE_URL", db_url)
     monkeypatch.setenv("MLFLOW_TRACKING_URI", tracking_uri)
     monkeypatch.setenv("DRIFT_REPORTS_DIR", str(reports_dir))
 
     client = TestClient(sim_service.app)
     for cycle in range(3):
+        with mlflow.start_run():
+            sim_info = mlflow.sklearn.log_model(
+                clf,
+                name="model",
+                pip_requirements=["scikit-learn"],
+                registered_model_name=REGISTERED_MODEL_NAME,
+            )
+        sim_ver = str(sim_info.registered_model_version)
+        ml_client.set_model_version_tag(REGISTERED_MODEL_NAME, sim_ver, SOURCE_TAG_KEY, SIMULATION_SOURCE_VALUE)
+
         eng = create_engine(db_url)
         with eng.begin() as conn:
             conn.execute(
@@ -220,23 +240,24 @@ def test_reset_restores_db_aliases_and_reload_three_times(
                     INSERT INTO predictions (
                         request_id, created_at, default_probability, prediction,
                         model_name, model_alias, model_version, latency_ms
-                    ) VALUES (:rid, '2026-12-06 12:00:00', 0.3, 0, 'loan-default-model', 'champion', '4', 10.0)
+                    ) VALUES (:rid, '2026-12-06 12:00:00', 0.3, 0, 'loan-default-model', 'champion', :ver, 10.0)
                     """
                 ),
-                {"rid": f"req-{cycle}"},
+                {"rid": f"req-{cycle}", "ver": sim_ver},
             )
             conn.execute(
                 text(
                     """
                     INSERT INTO model_events (created_at, event_type, champion_version, challenger_version)
-                    VALUES ('2026-12-06 12:00:00', 'promoted', '4', '4')
+                    VALUES ('2026-12-06 12:00:00', 'promoted', :ver, :ver)
                     """
-                )
+                ),
+                {"ver": sim_ver},
             )
         eng.dispose()
 
         (reports_dir / f"drift_report_{cycle}.html").write_text("<html></html>", encoding="utf-8")
-        ml_client.set_registered_model_alias(REGISTERED_MODEL_NAME, CHAMPION_ALIAS, "4")
+        ml_client.set_registered_model_alias(REGISTERED_MODEL_NAME, CHAMPION_ALIAS, sim_ver)
         ml_client.set_registered_model_alias(REGISTERED_MODEL_NAME, CHALLENGER_ALIAS, "2")
 
         with patch("simulator.service.reload_and_verify_api", return_value=(True, "ok")) as mock_reload:
@@ -245,12 +266,16 @@ def test_reset_restores_db_aliases_and_reload_three_times(
             body = resp.json()
             assert body["champion_version"] == "3"
             assert body["challenger_version"] is None
+            assert body["deleted_simulation_versions"] == [sim_ver]
             mock_reload.assert_called_once()
 
         assert str(ml_client.get_model_version_by_alias(REGISTERED_MODEL_NAME, CHAMPION_ALIAS).version) == "3"
         with pytest.raises(Exception):
             ml_client.get_model_version_by_alias(REGISTERED_MODEL_NAME, CHALLENGER_ALIAS)
-        assert len(ml_client.search_model_versions(f"name='{REGISTERED_MODEL_NAME}'")) == 4
+        remaining_versions = sorted(
+            str(mv.version) for mv in ml_client.search_model_versions(f"name='{REGISTERED_MODEL_NAME}'")
+        )
+        assert remaining_versions == ["1", "2", "3"]
 
         eng = create_engine(db_url)
         with eng.connect() as conn:
@@ -393,10 +418,17 @@ def test_live_simulator_three_scenarios_and_reset() -> None:
     assert res_harmful["stage"] == "completed", res_harmful
     assert res_harmful["decision"] == "promoted"
 
-    # 4. Final reset returns baseline v3 on /health
+    # 4. Final reset returns baseline model on /health
+    from mlflow import MlflowClient
+
+    from training.bootstrap import find_baseline_version
+
+    ml_client = MlflowClient(tracking_uri=os.getenv("MLFLOW_TRACKING_URI", "http://127.0.0.1:5000"))
+    expected_baseline = find_baseline_version(ml_client, REGISTERED_MODEL_NAME)
+    assert expected_baseline is not None
     reset_final = requests.post(f"{sim_url}/reset", timeout=35.0)
     assert reset_final.status_code == 200
-    assert reset_final.json()["champion_version"] == "3"
+    assert reset_final.json()["champion_version"] == expected_baseline
     health = requests.get("http://127.0.0.1:8000/health", timeout=10.0).json()
-    assert str(health["model_version"]) == "3"
+    assert str(health["model_version"]) == expected_baseline
 

@@ -11,6 +11,7 @@ mlartifacts/
 mlflow.db
 data/
 *.csv
+!docs/load_test/*.csv
 *.parquet
 artifacts/
 reports/

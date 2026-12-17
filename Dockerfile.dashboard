@@ -13,6 +13,7 @@ RUN pip install --no-cache-dir -r /workspace/requirements-dashboard.txt
 COPY dashboard /workspace/dashboard
 COPY training/__init__.py /workspace/training/__init__.py
 COPY training/config.py /workspace/training/config.py
+COPY training/bootstrap.py /workspace/training/bootstrap.py
 
 EXPOSE 8501
 

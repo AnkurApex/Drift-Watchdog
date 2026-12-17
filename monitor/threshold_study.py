@@ -23,8 +23,6 @@ import matplotlib
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
-import mlflow
-import mlflow.sklearn
 import numpy as np
 import pandas as pd
 from scipy import stats
@@ -384,6 +382,9 @@ def run_threshold_study(
 
     importances = load_feature_importances(ARTIFACTS_DIR / "feature_importances.json")
 
+    import mlflow
+    import mlflow.sklearn
+
     mlflow.set_tracking_uri(MLFLOW_TRACKING_URI)
     model = mlflow.sklearn.load_model(f"models:/{REGISTERED_MODEL_NAME}@{CHAMPION_ALIAS}")
     base_stream_preds = model.predict_proba(stream_df)[:, 1].astype(np.float64)
@@ -501,9 +502,9 @@ def run_threshold_study(
             false_alarms += sum(evaluate_rule_on_sequence(p_scores, importances, params))
         fa_per_100 = round(100.0 * false_alarms / total_stable_windows, 2)
 
-        def _median_delay(scen_name: str) -> Optional[int]:
+        def _median_delay(scen_name: str, rule_params: RuleParams = params) -> Optional[int]:
             delays = [
-                _first_delay(w_seq, importances, params, shift_start_idx=1000)
+                _first_delay(w_seq, importances, rule_params, shift_start_idx=1000)
                 for w_seq in scenario_windows[scen_name]
             ]
             detected = [d for d in delays if d is not None]
@@ -595,7 +596,7 @@ def run_threshold_study(
         "# Phase 5: Drift Threshold Study & Rule Selection",
         "",
         f"- **Reproducible seed:** `{seed}`",
-        f"- **Drift statistics:** Wasserstein distance (normalized std) for numeric features & `default_probability`; Jensen-Shannon divergence for categorical features.",
+        "- **Drift statistics:** Wasserstein distance (normalized std) for numeric features & `default_probability`; Jensen-Shannon divergence for categorical features.",
         f"- **Stable sweep:** `{passes}` shuffled passes over `stream_pool.csv` (`{windows_per_pass}` disjoint `{window_size}`-row windows/pass = **`{total_stable_windows}` stable windows**).",
         f"- **Baseline stable AUC:** `{stable_auc_mean:.4f}` ± `{stable_auc_std:.4f}` (`2σ_AUC = {auc_actionable_cutoff:.4f}`).",
         f"- **Baseline stable F1 (at `{PREDICTION_THRESHOLD}`):** `{stable_f1_mean:.4f}` ± `{stable_f1_std:.4f}` (`2σ_F1 = {f1_actionable_cutoff:.4f}`); baseline predicted default rate: `{stable_pred_rate_mean * 100:.2f}%`.",

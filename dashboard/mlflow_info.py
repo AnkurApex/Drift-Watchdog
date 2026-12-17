@@ -7,8 +7,8 @@ from typing import Any, Optional
 
 import requests
 import streamlit as st
-from mlflow import MlflowClient
 
+from training.bootstrap import find_baseline_version
 from training.config import (
     API_URL,
     CHALLENGER_ALIAS,
@@ -18,7 +18,7 @@ from training.config import (
 )
 
 
-def _safe_alias_version(client: MlflowClient, model_name: str, alias: str) -> Optional[str]:
+def _safe_alias_version(client: Any, model_name: str, alias: str) -> Optional[str]:
     try:
         mv = client.get_model_version_by_alias(model_name, alias)
         return str(mv.version)
@@ -38,11 +38,15 @@ def fetch_registry_and_api_status(
 
     champion_version: Optional[str] = None
     challenger_version: Optional[str] = None
+    baseline_version: Optional[str] = None
     mlflow_error: Optional[str] = None
     try:
+        from mlflow import MlflowClient
+
         client = MlflowClient(tracking_uri=uri)
         champion_version = _safe_alias_version(client, model_name, CHAMPION_ALIAS)
         challenger_version = _safe_alias_version(client, model_name, CHALLENGER_ALIAS)
+        baseline_version = find_baseline_version(client, model_name=model_name)
     except Exception as exc:
         mlflow_error = str(exc)
 
@@ -65,6 +69,7 @@ def fetch_registry_and_api_status(
     return {
         "champion_version": champion_version,
         "challenger_version": challenger_version,
+        "baseline_version": baseline_version,
         "mlflow_error": mlflow_error,
         "api_status": api_status,
         "api_model_version": api_model_version,

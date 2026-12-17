@@ -15,12 +15,8 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-import mlflow
-import mlflow.sklearn
 import numpy as np
 import pandas as pd
-from mlflow import MlflowClient
-from mlflow.models import infer_signature
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import Pipeline
@@ -242,8 +238,14 @@ def build_estimator_from_params(
     return "xgboost", XGBClassifier(**params), params
 
 
+def _get_mlflow_client(tracking_uri: str) -> Any:
+    from mlflow import MlflowClient
+
+    return MlflowClient(tracking_uri=tracking_uri)
+
+
 def read_champion_hyperparams(
-    client: MlflowClient,
+    client: Any,
     model_name: str = REGISTERED_MODEL_NAME,
     champion_alias: str = CHAMPION_ALIAS,
 ) -> tuple[str, str, dict[str, Any]]:
@@ -265,12 +267,17 @@ def train_challenger(
     old_sample_size: int = RETRAIN_OLD_SAMPLE,
     recent_weight: float = RETRAIN_RECENT_WEIGHT,
     random_state: int = RANDOM_STATE,
+    model_tags: Optional[dict[str, str]] = None,
 ) -> dict[str, Any]:
     """Train a challenger using champion hyperparameters, register, and alias @challenger."""
+    import mlflow
+    import mlflow.sklearn
+    from mlflow.models import infer_signature
+
     uri = tracking_uri or os.getenv("MLFLOW_TRACKING_URI", MLFLOW_TRACKING_URI)
     mlflow.set_tracking_uri(uri)
     mlflow.set_experiment(experiment_name)
-    client = MlflowClient(tracking_uri=uri)
+    client = _get_mlflow_client(uri)
 
     champion_version, champion_run_id, champ_params = read_champion_hyperparams(
         client, model_name=model_name, champion_alias=champion_alias
@@ -346,13 +353,15 @@ def train_challenger(
             }
         )
         mlflow.log_metrics(all_metrics)
-        mlflow.set_tags(
-            {
-                "phase": "phase_6_retrain",
-                "role": "challenger",
-                "parent_champion_version": champion_version,
-            }
-        )
+        run_tags = {
+            "phase": "phase_6_retrain",
+            "role": "challenger",
+            "parent_champion_version": champion_version,
+        }
+        if model_tags:
+            for k, v in model_tags.items():
+                run_tags[str(k)] = str(v)
+        mlflow.set_tags(run_tags)
 
         with tempfile.TemporaryDirectory() as tmp_dir:
             tmp = Path(tmp_dir)
@@ -385,6 +394,9 @@ def train_challenger(
         )
 
     new_version = str(model_info.registered_model_version)
+    if model_tags:
+        for k, v in model_tags.items():
+            client.set_model_version_tag(model_name, new_version, str(k), str(v))
     client.set_registered_model_alias(
         name=model_name,
         alias=challenger_alias,
@@ -515,11 +527,14 @@ def retrain_from_db(
     holdout_frac: float = RETRAIN_HOLDOUT_FRAC,
     cooldown_requests: int = RETRAIN_COOLDOWN_REQUESTS,
     recent_weight: float = RETRAIN_RECENT_WEIGHT,
+    model_tags: Optional[dict[str, str]] = None,
 ) -> dict[str, Any]:
     """Run guarded automated retraining from Postgres labels + train.csv."""
+    import mlflow
+
     uri = tracking_uri or os.getenv("MLFLOW_TRACKING_URI", MLFLOW_TRACKING_URI)
     mlflow.set_tracking_uri(uri)
-    client = MlflowClient(tracking_uri=uri)
+    client = _get_mlflow_client(uri)
     champion_version = str(
         client.get_model_version_by_alias(REGISTERED_MODEL_NAME, CHAMPION_ALIAS).version
     )
@@ -562,6 +577,7 @@ def retrain_from_db(
         holdout_frac=holdout_frac,
         old_sample_size=old_sample_size,
         recent_weight=recent_weight,
+        model_tags=model_tags,
     )
     log_model_event(
         engine=engine,

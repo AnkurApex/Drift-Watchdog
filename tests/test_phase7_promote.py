@@ -9,14 +9,10 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
 
-import mlflow
-import mlflow.sklearn
 import numpy as np
 import pandas as pd
 import pytest
 import requests
-from mlflow import MlflowClient
-from mlflow.models import infer_signature
 from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import Pipeline
 
@@ -253,6 +249,11 @@ def test_holdout_leak_zero_shared_loan_ids() -> None:
 
 
 def _register_test_models(tmp_path: Path, shift_income_ref: bool = True) -> tuple[str, pd.DataFrame, list[str]]:
+    import mlflow
+    import mlflow.sklearn
+    from mlflow import MlflowClient
+    from mlflow.models import infer_signature
+
     db_uri = f"sqlite:///{(tmp_path / 'mlflow_p7.db').as_posix()}"
     mlflow.set_tracking_uri(db_uri)
     mlflow.set_experiment("phase7-unit")
@@ -343,6 +344,8 @@ def _register_test_models(tmp_path: Path, shift_income_ref: bool = True) -> tupl
 
 def test_failed_reload_reverts_alias_and_logs_rolled_back(tmp_path: Path) -> None:
     """If /health does not confirm new version during promotion, @champion reverts automatically."""
+    from mlflow import MlflowClient
+
     from training.rollback import reload_and_verify_api
 
     with (
@@ -386,6 +389,8 @@ def test_failed_reload_reverts_alias_and_logs_rolled_back(tmp_path: Path) -> Non
 
 def test_promote_then_rollback_restores_version_and_reference_data(tmp_path: Path) -> None:
     """Promote moves to v2 + v2 reference; rollback restores v1 + v1 reference."""
+    from mlflow import MlflowClient
+
     db_uri, holdout_df, _ = _register_test_models(tmp_path, shift_income_ref=True)
     events: list[dict[str, Any]] = []
     y_h = holdout_df[TARGET_COLUMN].to_numpy(dtype=int)
@@ -501,6 +506,7 @@ def test_auto_rollback_triggers_when_post_promo_f1_drops_below_2sigma(tmp_path: 
 )
 def test_live_promote_health_and_rollback_cycle() -> None:
     """Integration: verify live /health + model_events + rollback consistency."""
+    from mlflow import MlflowClient
     from sqlalchemy import create_engine, text
 
     from db.logger import build_database_url

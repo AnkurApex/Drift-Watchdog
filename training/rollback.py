@@ -15,12 +15,12 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 import requests
-from mlflow import MlflowClient
 from sqlalchemy import create_engine
 from sqlalchemy.engine import Engine
 
 from db.logger import build_database_url
 from training.config import (
+    ADMIN_TOKEN_HEADER,
     API_URL,
     CHAMPION_ALIAS,
     MLFLOW_TRACKING_URI,
@@ -31,15 +31,26 @@ from training.retrain import log_model_event
 logger = logging.getLogger("drift_watchdog.rollback")
 
 
+def admin_headers(admin_token: Optional[str] = None) -> dict[str, str]:
+    """Return X-Admin-Token header dict when an admin token is available."""
+    token = admin_token if admin_token is not None else os.getenv("ADMIN_TOKEN", "")
+    return {ADMIN_TOKEN_HEADER: token} if token else {}
+
+
 def reload_and_verify_api(
     expected_version: str,
     api_url: str = API_URL,
     timeout: float = 15.0,
+    admin_token: Optional[str] = None,
 ) -> tuple[bool, str]:
     """Call POST /reload and verify GET /health reports `expected_version`."""
     base = api_url.rstrip("/")
     try:
-        reload_resp = requests.post(f"{base}/reload", timeout=timeout)
+        reload_resp = requests.post(
+            f"{base}/reload",
+            headers=admin_headers(admin_token),
+            timeout=timeout,
+        )
         if reload_resp.status_code != 200:
             return False, f"/reload HTTP {reload_resp.status_code}: {reload_resp.text[:200]}"
 
@@ -71,6 +82,8 @@ def rollback_champion(
     dry_run: bool = False,
 ) -> dict[str, Any]:
     """Restore @champion to its previous version, reload API, and log `rolled_back`."""
+    from mlflow import MlflowClient
+
     uri = tracking_uri or os.getenv("MLFLOW_TRACKING_URI", MLFLOW_TRACKING_URI)
     client = MlflowClient(tracking_uri=uri)
 

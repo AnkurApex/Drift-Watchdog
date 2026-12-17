@@ -14,20 +14,15 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-import mlflow
-import mlflow.sklearn
 import numpy as np
 import pandas as pd
 import pytest
 import requests
-from mlflow import MlflowClient
-from mlflow.models import infer_signature
 from sklearn.linear_model import LogisticRegression
 from sklearn.pipeline import Pipeline
 
 from monitor.alerts import format_message, next_episode_state, send_telegram, should_alert
 from training.config import (
-    CATEGORICAL_FEATURES,
     CHAMPION_ALIAS,
     FEATURE_COLUMNS,
     NUMERIC_FEATURES,
@@ -153,7 +148,7 @@ def test_guards_block_insufficient_labels_and_cooldown() -> None:
     mock_client.get_model_version_by_alias.return_value = mock_mv
 
     with (
-        patch("training.retrain.MlflowClient", return_value=mock_client),
+        patch("training.retrain._get_mlflow_client", return_value=mock_client),
         patch("training.retrain.fetch_recent_labelled_predictions", return_value=_make_synthetic_df(2500)),
         patch("training.retrain.count_requests_since_last_retrain", return_value=500),
         patch("training.retrain.log_model_event", side_effect=lambda **kw: events.append(kw) or 1),
@@ -167,7 +162,7 @@ def test_guards_block_insufficient_labels_and_cooldown() -> None:
         assert events[-1]["alert_id"] == 7
 
     with (
-        patch("training.retrain.MlflowClient", return_value=mock_client),
+        patch("training.retrain._get_mlflow_client", return_value=mock_client),
         patch("training.retrain.fetch_recent_labelled_predictions", return_value=_make_synthetic_df(200)),
         patch("training.retrain.count_requests_since_last_retrain", return_value=None),
         patch("training.retrain.log_model_event", side_effect=lambda **kw: events.append(kw) or 2),
@@ -217,6 +212,11 @@ def test_build_training_set_reserves_newest_holdout_by_time() -> None:
 
 def test_train_challenger_registers_challenger_and_preserves_champion(tmp_path: Path) -> None:
     """Offline MLflow test: challenger gets @challenger + holdout artifact; @champion untouched."""
+    import mlflow
+    import mlflow.sklearn
+    from mlflow import MlflowClient
+    from mlflow.models import infer_signature
+
     db_uri = f"sqlite:///{(tmp_path / 'mlflow_phase6.db').as_posix()}"
     mlflow.set_tracking_uri(db_uri)
     mlflow.set_experiment("phase6-unit-baseline")
@@ -244,6 +244,7 @@ def test_train_challenger_registers_challenger_and_preserves_champion(tmp_path: 
             signature=sig,
             input_example=X_init.head(3),
             serialization_format="cloudpickle",
+            pip_requirements=["scikit-learn"],
             registered_model_name=REGISTERED_MODEL_NAME,
         )
     champ_ver = str(info.registered_model_version)
@@ -280,9 +281,11 @@ def test_train_challenger_registers_challenger_and_preserves_champion(tmp_path: 
 )
 def test_live_phase6_tables_and_registry() -> None:
     """Verify alerts & model_events exist and @champion/@challenger aliases in live MLflow."""
+    from mlflow import MlflowClient
     from sqlalchemy import create_engine, text
 
     from db.logger import build_database_url
+    from training.bootstrap import find_baseline_version
 
     db_url = build_database_url() or "postgresql+psycopg2://watchdog:watchdog_local_secret@127.0.0.1:5432/drift_watchdog"
     engine = create_engine(db_url)
@@ -300,7 +303,9 @@ def test_live_phase6_tables_and_registry() -> None:
 
     client = MlflowClient(tracking_uri="http://127.0.0.1:5000")
     champ = client.get_model_version_by_alias(REGISTERED_MODEL_NAME, CHAMPION_ALIAS)
-    assert str(champ.version) == "3"
+    baseline_ver = find_baseline_version(client, REGISTERED_MODEL_NAME)
+    assert baseline_ver is not None
+    assert int(champ.version) >= int(baseline_ver)
 
 
 if __name__ == "__main__":
