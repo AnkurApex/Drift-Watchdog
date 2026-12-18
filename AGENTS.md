@@ -33,7 +33,7 @@ This file defines the coding standards, engineering rules, quality benchmarks, a
    - Never log or expose secrets (`TELEGRAM_BOT_TOKEN` must pass through `sanitize_token`; `.env` is gitignored).
    - Use parameterized SQLAlchemy queries; enforce `dashboard_ro` least-privilege read-only access for the dashboard.
    - Gate destructive/demo endpoints (`POST /simulate`, `POST /reset`) behind `DEMO_MODE=true`.
-   - Note: `POST /reload` currently has no auth for local dev; require auth/RBAC before production deployment.
+   - `POST /reload` requires `X-Admin-Token` matching `ADMIN_TOKEN` (`hmac.compare_digest`, returning `401` when unset or invalid); upgrade to per-user RBAC/JWT for multi-tenant production.
 3. **Accessibility (A11Y) & UX:**
    - Dashboard charts (`dashboard/charts.py`) must use clear axis labels, `Asia/Kolkata` (IST) timestamps, color-safe contrast, and descriptive titles.
    - Disable simulation buttons while a run is active to prevent accidental double-triggers.

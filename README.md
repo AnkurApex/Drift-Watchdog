@@ -13,6 +13,7 @@ drift-watchdog/
   dashboard/          # Streamlit app (Phase 8)
   db/                 # PostgreSQL schema and migrations (Phase 3)
   tests/              # Unit tests, drift-rule tests, API tests
+  benchmarks/         # Locust load tests & mode comparison runner (Phase 10)
   docker-compose.yml  # Local stack orchestration
   .github/workflows/  # CI/CD workflows
   requirements.txt    # Pinned Python dependencies
@@ -136,9 +137,20 @@ drift-watchdog/
   - `POST /reset` cancels any active simulation, truncates operational Postgres tables (`predictions`, `labels`, `drift_runs`, `feature_drift_scores`, `alerts`, `model_events`), moves `@champion` back to `BASELINE_MODEL_VERSION` (`v3`), clears `@challenger` (never deleting MLflow model versions), and verifies `POST /reload` + `/health`.
 - **Tests ([`tests/test_phase9_simulator.py`](tests/test_phase9_simulator.py)):** Covers exact multiplier & null preservation, `LTV > 75` segment isolation for concept drift, monotonic gradual ramp, `DEMO_MODE=false` `403` gating, `409` concurrency lock, repeated 3-cycle `POST /reset`, dashboard demo controls `AppTest`, and live end-to-end verification across all three scenarios + mid-run resets.
 
+## Phase 10: Load Testing, Idempotent Bootstrap & CI/CD
+
+- **Locust load benchmarks ([`benchmarks/locustfile.py`](benchmarks/locustfile.py), [`benchmarks/run_load_test.py`](benchmarks/run_load_test.py), [`docs/load_test.md`](docs/load_test.md)):** Benchmarks `POST /predict` across all three `PREDICTION_LOGGING_MODE` configurations (`10` concurrent `HttpUser`s, `5 users/s` spawn rate, `30s` per mode after a `20`-request warmup on a single Uvicorn worker):
+  - `sync` (inline DB write): `3,050` requests, `0.00%` failures, `105.93` RPS, `89 ms` p50 / `140 ms` p95 / `200 ms` p99.
+  - `background` (`BackgroundTasks`): `2,928` requests, `0.00%` failures, `101.68` RPS, `93 ms` p50 / `140 ms` p95 / `190 ms` p99.
+  - `off` (inference only): `3,468` requests, `0.00%` failures, `119.79` RPS, `79 ms` p50 / `120 ms` p95 / `160 ms` p99.
+- **Idempotent MLflow bootstrap ([`training/bootstrap.py`](training/bootstrap.py), `bootstrap` service in [`docker-compose.yml`](docker-compose.yml)):** Runs as a one-shot init container before `api`, `monitor`, `dashboard`, and `simulator`. Resolves the baseline model by `baseline=true` tag (`find_baseline_version` / `resolve_baseline_version`), tags an existing `@champion` if present without retraining, restores `@champion` if missing, or runs `split_dataset` + `train_and_log_baselines` on a fresh registry.
+- **CI workflow ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)):** Triggered on pushes and pull requests to `master` and `main` with two jobs:
+  - `lint-and-test`: Python `3.13`, `ruff check .`, and `pytest -m "not integration" -v`.
+  - `docker-build`: Matrix Docker Buildx verification for `Dockerfile` (`api`), `Dockerfile.monitor` (`monitor`), and `Dockerfile.dashboard` (`dashboard`).
+
 ## Limitations
 
-- **`POST /reload` has no authentication:** Acceptable for local development and portfolio demos; in production, administrative reload/promotion endpoints must be protected with authentication and RBAC.
+- **`POST /reload` uses a shared service token (`ADMIN_TOKEN`):** `POST /reload` requires the `X-Admin-Token` header matching `ADMIN_TOKEN` (constant-time `hmac.compare_digest`, returning `401` if unset or invalid). For multi-user production environments, replace or augment this shared token with per-user RBAC / OAuth2-JWT.
 - **Prediction logging failures are non-fatal:** If PostgreSQL is unavailable, [`PostgresPredictionLogger`](db/logger.py) catches the error, increments the `failed` counter exposed on `/health`, and continues serving `/predict` so database outages never take down inference.
 - **Complete-case validity:** As noted in the selection-bias section above, the model is trained and calibrated only on complete-numeric loan applications (`16.33%` base default rate vs. `24.64%` raw).
 
