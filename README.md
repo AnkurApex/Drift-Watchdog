@@ -1,6 +1,9 @@
 # Drift Watchdog
 
-[![CI](https://github.com/AnkurApex/Drift-Watchdog/actions/workflows/ci.yml/badge.svg)](https://github.com/AnkurApex/Drift-Watchdog/actions/workflows/ci.yml)
+
+https://github.com/user-attachments/assets/b45c2a4b-f2c5-4bce-9f7e-0563e5f04d19
+
+
 
 A loan default model that watches itself. Drift Watchdog serves predictions, checks incoming data for drift, alerts once per incident, retrains a challenger model, and swaps it in only if it is provably better. If it isn't, the challenger is rejected. If a promoted model misbehaves, it rolls back.
 
