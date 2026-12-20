@@ -1,6 +1,54 @@
 # Drift Watchdog
 
-A self-monitoring ML system that detects data/prediction drift, alerts, retrains on fresh data, and promotes a new model only if it beats the current champion (otherwise rolling back).
+A self-monitoring ML system for loan default prediction (`Loan_Default.csv`) that detects data, prediction, and concept drift, triggers episode-based alerts, retrains challenger models on fresh labelled data, and promotes a new model only if it beats the current `@champion` on a paired-bootstrap gate—otherwise rejecting or rolling back.
+
+## Key Highlights
+
+| Area | Verified Result |
+| :--- | :--- |
+| **Baseline Model (`v3` XGBoost)** | `0.8012` ROC-AUC / `0.4859` F1 on held-out `stream_pool.csv` (`0.8116` val AUC, 22 audited features) |
+| **Serving Throughput & Latency** | `101.68 req/s` (`140 ms` p95) with async DB logging; `119.79 req/s` (`120 ms` p95) inference-only (`0%` errors) |
+| **Drift Detection (`weighted_0.015_t0.10_M3`)** | `0/480` false alarms on stable traffic, `0/2` missed actionable shifts, `1,500`-req median detection delay |
+| **Promotion Gate & Recovery** | `2.0%` (`2/100`) false promotions on stable data; `100%` (`30/30`) on harmful drift; recovers rolling AUC `0.6204 -> 0.7357` |
+| **End-to-End Simulator & Tests** | `5/5` harmful-drift runs promoted in `20.7s–42.2s`; `54/54` unit + live Docker integration tests passing |
+
+## Architecture
+
+```mermaid
+flowchart LR
+    Traffic["Stream / Simulator (:8001)"] -->|POST /predict| API["FastAPI (:8000)"]
+    API -->|non-fatal log| PG[("PostgreSQL (:5432)")]
+    API -->|loads @champion| MLflow[("MLflow Registry (:5000)")]
+    PG -->|unprocessed windows| Monitor["Evidently Monitor"]
+    Monitor -->|episode alert| TG["Telegram"]
+    Monitor -->|guarded retrain + bootstrap gate| MLflow
+    Monitor -->|X-Admin-Token POST /reload| API
+    PG -.->|dashboard_ro SELECT| Dash["Streamlit Dashboard (:8501)"]
+```
+
+## Quickstart
+
+1. **Download the dataset (not tracked in git):**
+   Download `Loan_Default.csv` (`148,670` rows, target `Status`) from Kaggle (Loan Default dataset) and place it in the repository root (`./Loan_Default.csv`).
+2. **Configure environment variables:**
+   ```powershell
+   Copy-Item .env.example .env
+   ```
+3. **Build and start all services** (`bootstrap` automatically splits data and registers the baseline model if MLflow is empty):
+   ```powershell
+   docker compose up -d --build
+   ```
+4. **Open the interfaces:**
+   - **Streamlit Dashboard:** `http://localhost:8501` (live metrics, Evidently reports, and interactive drift simulator controls)
+   - **FastAPI Docs & Health:** `http://localhost:8000/docs` and `http://localhost:8000/health`
+   - **MLflow UI:** `http://localhost:5000`
+   - **Simulator API:** `http://localhost:8001`
+5. **Run lint and tests:**
+   ```powershell
+   ruff check .
+   pytest -m "not integration" -v        # fast unit tests (47 tests)
+   $env:RUN_INTEGRATION="1"; pytest -v   # full unit + live Docker suite (54 tests)
+   ```
 
 ## Repository Structure
 
@@ -147,6 +195,29 @@ drift-watchdog/
 - **CI workflow ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)):** Triggered on pushes and pull requests to `master` and `main` with two jobs:
   - `lint-and-test`: Python `3.13`, `ruff check .`, and `pytest -m "not integration" -v`.
   - `docker-build`: Matrix Docker Buildx verification for `Dockerfile` (`api`), `Dockerfile.monitor` (`monitor`), and `Dockerfile.dashboard` (`dashboard`).
+
+## Write Reliability & Observability
+
+Prediction logging to PostgreSQL (`predictions` table via SQLAlchemy `QueuePool`) is non-fatal: a failed write is recorded in memory but never fails or blocks `/predict`. Logging runs in one of three modes (`background`, `sync`, `off`) controlled by `PREDICTION_LOGGING_MODE`.
+
+`GET /health` exposes live logging counters under `logging_stats`:
+
+```json
+{"mode": "background", "enabled": true, "total_attempts": 0, "succeeded": 0, "failed": 0, "last_error": null}
+```
+
+`failed` and `last_error` show whether predictions are being lost to the database. The counters are in-memory (per worker process) and reset when the API restarts.
+
+### Load-test validation (Locust, 10 users, 30 s per mode)
+
+| Logging mode | Requests | HTTP failures | RPS | p95 (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| `sync` (inline DB write) | 3,050 | 0 (0.00%) | 105.93 | 140 |
+| `background` (`BackgroundTasks`) | 2,928 | 0 (0.00%) | 101.68 | 140 |
+| `off` (inference only) | 3,468 | 0 (0.00%) | 119.79 | 120 |
+| **Total** | **9,446** | **0 (0.00%)** | — | — |
+
+Full methodology and raw CSV artifacts are in [`docs/load_test.md`](docs/load_test.md).
 
 ## Limitations
 
