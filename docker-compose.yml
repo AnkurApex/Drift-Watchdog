@@ -62,7 +62,8 @@ services:
       mlflow:
         condition: service_healthy
     volumes:
-      - ./data/splits:/workspace/data/splits:ro
+      - ./Loan_Default.csv:/workspace/Loan_Default.csv:ro
+      - ./data/splits:/workspace/data/splits
       - ./artifacts:/workspace/artifacts:ro
     environment:
       - MLFLOW_TRACKING_URI=http://mlflow:5000
